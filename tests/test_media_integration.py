@@ -1,6 +1,7 @@
 """Real CLI/HTTP/FFmpeg checks; only YouTube metadata extraction is substituted."""
 
 from contextlib import contextmanager
+from datetime import date, datetime, time
 import errno
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -11,16 +12,117 @@ import pty
 import re
 import select
 import shutil
+import signal
+import sqlite3
 import subprocess
 import sys
-from threading import Thread
+from threading import Event, Lock, Thread
 from time import monotonic
+from urllib.request import urlopen
 
 import pytest
 
 ID = "testclip001"
 SECOND_ID = "testclip002"
 PLAYLIST_URL = "https://www.youtube.com/playlist?list=PL_silent_fixture"
+
+# Only initial YouTube metadata/listing, storage roots, and time are replaced.
+# All media requests still go through the production guarded yt-dlp transport.
+CLI_HOOKS = r'''
+import atexit
+import json
+import os
+from pathlib import Path
+from threading import Lock
+import time
+from urllib.parse import parse_qs, urlsplit
+
+from yt_dlp.utils import DownloadError
+from ytdl import backend, storage, transport
+from ytdl.models import AppError
+from ytdl.session import RunSession
+
+storage.shared_log_path = lambda: Path(os.environ["YTDL_TEST_SHARED"])
+storage.private_state_path = lambda: Path(os.environ["YTDL_TEST_PRIVATE"])
+
+clock_path = Path(os.environ["YTDL_TEST_CLOCK"])
+clock = json.loads(clock_path.read_text()) if clock_path.exists() else {
+    "wall": time.time(), "mono": 0.0, "waited": 0.0,
+}
+clock_lock = Lock()
+
+def save_clock():
+    temporary = clock_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(clock))
+    temporary.replace(clock_path)
+
+atexit.register(save_clock)
+save_clock()
+original_init = RunSession.__init__
+
+def fixture_init(self, shared, journal, job, **kwargs):
+    shared.now = lambda: clock["wall"]
+    def wait(event, seconds):
+        if os.environ.get("YTDL_TEST_REAL_WAIT"):
+            return event.wait(seconds)
+        if event.is_set():
+            return True
+        with clock_lock:
+            clock["wall"] += seconds
+            clock["mono"] += seconds
+            clock["waited"] += seconds
+            save_clock()
+        return event.is_set()
+    kwargs.update(now=lambda: clock["wall"], monotonic=lambda: clock["mono"], wait=wait)
+    original_init(self, shared, journal, job, **kwargs)
+
+RunSession.__init__ = fixture_init
+
+def payload():
+    with open(os.environ["YTDL_TEST_METADATA"], encoding="utf-8") as source:
+        return json.load(source)
+
+def fixture_metadata(url, capabilities, *, session):
+    session.checkpoint()
+    data = payload()
+    if "playlist" not in data:
+        return data
+    if data["playlist"].get("_test_error"):
+        raise AssertionError("Private playlist fetched video metadata")
+    video_id = parse_qs(urlsplit(url).query)["v"][0]
+    info = data["videos"][video_id]
+    if info.get("_test_error"):
+        raise AppError(info["_test_error"])
+    return info
+
+listing_attempts = 0
+
+def fixture_extraction(self, url, *args, **kwargs):
+    global listing_attempts
+    data = payload()
+    if "playlist" not in data:
+        raise AssertionError("Unexpected extraction outside initial playlist listing")
+    info = data["playlist"]
+    if info.get("_test_error"):
+        raise AppError(info["_test_error"])
+    listing_attempts += 1
+    with open(os.environ["YTDL_TEST_CLOCK"] + ".listings", "a") as log:
+        log.write(str(listing_attempts) + "\n")
+    entries = info["entries"]
+    attempt = listing_attempts
+    def listing():
+        yield entries[0]
+        if info.get("_test_late_bot") and (attempt == 1 or info.get("_test_repeat_bot")):
+            if attempt == 1:
+                assert os.read(int(os.environ["YTDL_TEST_LISTING_FD"]), 1) == b"1"
+            raise DownloadError("YouTube is requiring a captcha challenge before playback")
+        yield from entries[1:]
+    info["entries"] = listing()
+    return info
+
+backend.fetch_metadata = fixture_metadata
+transport.GuardedYoutubeDL.extract_info = fixture_extraction
+'''
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
@@ -65,9 +167,9 @@ def media_server(tmp_path_factory):
 
 
 @contextmanager
-def terminal(command, environment):
+def terminal(command, environment, *, pass_fds=()):
     master, slave = pty.openpty()
-    process = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=environment, start_new_session=True)
+    process = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=environment, start_new_session=True, pass_fds=pass_fds)
     os.close(slave)
     try:
         yield master, process
@@ -78,10 +180,12 @@ def terminal(command, environment):
         os.close(master)
 
 
-def drive_cli(environment, answers, arguments=(), *, url=None, expected_status=0):
+def drive_cli(environment, answers, arguments=(), *, url=None, expected_status=0,
+              on_output=None, pass_fds=(), expect_saved=True):
     executable = Path(sys.executable).parent / "ytdl"
     assert executable.is_file(), "Install the package into the test environment first"
-    with terminal([str(executable), url or f"https://www.youtube.com/watch?v={ID}", *arguments], environment) as (master, process):
+    command = [str(executable), *([] if url is False else [url or f"https://www.youtube.com/watch?v={ID}"]), *arguments]
+    with terminal(command, environment, pass_fds=pass_fds) as (master, process):
         transcript = bytearray()
         deadline = monotonic() + 20
         cursor = 0
@@ -98,6 +202,8 @@ def drive_cli(environment, answers, arguments=(), *, url=None, expected_status=0
                     return False
                 raise
             transcript.extend(block)
+            if on_output is not None:
+                on_output(transcript.decode(errors="replace"), process)
             return bool(block)
 
         for answer in answers:
@@ -111,7 +217,7 @@ def drive_cli(environment, answers, arguments=(), *, url=None, expected_status=0
         process.wait(timeout=3)
         output = transcript.decode(errors="replace")
         assert process.returncode == expected_status, output
-        if expected_status == 0:
+        if expected_status == 0 and expect_saved:
             assert "Saved:" in output, output
         return output
 
@@ -119,42 +225,24 @@ def drive_cli(environment, answers, arguments=(), *, url=None, expected_status=0
 @pytest.fixture
 def isolated_cli(tmp_path, media_server):
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(exist_ok=True)
     hooks = tmp_path / "hooks"
     hooks.mkdir()
     metadata = tmp_path / "metadata.json"
     metadata.write_text(json.dumps(media_server), encoding="utf-8")
-    (hooks / "sitecustomize.py").write_text(
-        "import json, os\n"
-        "from contextlib import contextmanager\n"
-        "from urllib.parse import parse_qs, urlsplit\n"
-        "from ytdl import backend, playlists\n"
-        "from ytdl.models import AppError\n"
-        "def payload():\n"
-        "    with open(os.environ['YTDL_TEST_METADATA'], encoding='utf-8') as f:\n"
-        "        return json.load(f)\n"
-        "def fixture_metadata(url, capabilities):\n"
-        "    data = payload()\n"
-        "    if 'playlist' not in data:\n"
-        "        return data\n"
-        "    if data['playlist'].get('_test_error'):\n"
-        "        raise AssertionError('Private playlist fetched video metadata')\n"
-        "    video_id = parse_qs(urlsplit(url).query)['v'][0]\n"
-        "    info = data['videos'][video_id]\n"
-        "    if info.get('_test_error'):\n"
-        "        raise AppError(info['_test_error'])\n"
-        "    return info\n"
-        "@contextmanager\n"
-        "def fixture_playlist(url, capabilities):\n"
-        "    info = payload()['playlist']\n"
-        "    if info.get('_test_error'):\n"
-        "        raise AppError(info['_test_error'])\n"
-        "    info['entries'] = iter(info['entries'])\n"
-        "    yield info\n"
-        "backend.fetch_metadata = fixture_metadata\n"
-        "playlists.open_playlist = fixture_playlist\n", encoding="utf-8",
+    shared = tmp_path / "shared"
+    shared.mkdir(mode=0o2770, exist_ok=True)
+    shared.chmod(0o2770)
+    database = shared / "ytdl.sqlite3"
+    database.touch(mode=0o660)
+    database.chmod(0o660)
+    (hooks / "sitecustomize.py").write_text(CLI_HOOKS, encoding="utf-8")
+    environment = dict(
+        os.environ, HOME=str(home), PYTHONPATH=str(hooks),
+        YTDL_TEST_METADATA=str(metadata), PYTHONUNBUFFERED="1",
+        YTDL_TEST_SHARED=str(database), YTDL_TEST_PRIVATE=str(tmp_path / "private" / "resume.sqlite3"),
+        YTDL_TEST_CLOCK=str(tmp_path / "clock.json"),
     )
-    environment = dict(os.environ, HOME=str(home), PYTHONPATH=str(hooks), YTDL_TEST_METADATA=str(metadata), PYTHONUNBUFFERED="1")
     return environment, home / "Downloads"
 
 
@@ -391,3 +479,260 @@ def test_playlist_partial_failure_keeps_successful_real_downloads(playlist_cli):
     assert_playlist_files(destination, output, "mp3", bitrate=192)
     assert f"Partial download, media stored at {destination}" in output
     assert "Download complete, media stored at" not in output
+
+
+@contextmanager
+def scripted_media(environment, media_server, responses):
+    """Serve real silent bytes after a deterministic sequence of HTTP responses."""
+    audio_url = next(source["url"] for source in media_server["formats"] if source["format_id"] == "a")
+    with urlopen(audio_url, timeout=3) as response:
+        audio = response.read()
+    requests = []
+    lock = Lock()
+    gates = [
+        specification["gate"] for sequence in responses.values() for specification in sequence
+        if specification.get("gate") is not None
+    ]
+
+    class Handler(QuietHandler):
+        def do_GET(self):
+            with lock:
+                sequence = responses.setdefault(self.path, [])
+                specification = sequence.pop(0) if sequence else {}
+                clock = json.loads(Path(environment["YTDL_TEST_CLOCK"]).read_text())
+                requests.append((self.path, clock["wall"]))
+            gate = specification.get("gate")
+            if gate is not None and not gate.wait(10):
+                self.send_error(504, "Test driver did not release the response")
+                return
+            status = specification.get("status", 200)
+            body = specification.get("body", audio if status == 200 else b"rate limited")
+            self.send_response(status)
+            self.send_header("Content-Type", specification.get("content_type", "audio/mp4"))
+            self.send_header("Content-Length", str(len(body)))
+            if "retry_after" in specification:
+                self.send_header("Retry-After", specification["retry_after"])
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", requests
+    finally:
+        # Release handlers even when an assertion in the driver fails.
+        for gate in gates:
+            gate.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def use_audio_source(info, url):
+    source = next(source for source in info["formats"] if source["format_id"] == "a")
+    info["formats"] = [dict(source, url=url)]
+
+
+def read_events(environment):
+    with sqlite3.connect(environment["YTDL_TEST_SHARED"]) as connection:
+        connection.row_factory = sqlite3.Row
+        return [dict(row) for row in connection.execute("SELECT * FROM events ORDER BY id")]
+
+
+def assert_real_mp3(path):
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)],
+        capture_output=True, text=True, check=True, timeout=5,
+    )
+    streams = json.loads(result.stdout)["streams"]
+    assert len(streams) == 1 and streams[0]["codec_name"] == "mp3"
+    assert path.stat().st_size > 0
+
+
+@pytest.mark.parametrize("blocking_response,expected_code,delay", [
+    ({"status": 429, "retry_after": "600"}, "http_error", 600),
+    ({"status": 200, "content_type": "text/html",
+      "body": b"<html>Sign in to confirm you're not a bot</html>"}, "bot_check", 300),
+])
+def test_terminal_guard_recovers_once_with_real_media(
+    isolated_cli, media_server, blocking_response, expected_code, delay,
+):
+    environment, destination = isolated_cli
+    info = json.loads(Path(environment["YTDL_TEST_METADATA"]).read_text())
+    with scripted_media(environment, media_server, {"/guarded.m4a": [blocking_response]}) as (base, requests):
+        use_audio_source(info, f"{base}/guarded.m4a")
+        write_playlist_payload(environment, info)
+        output = drive_cli(environment, [], ["--audio"])
+    assert [path for path, _ in requests] == ["/guarded.m4a", "/guarded.m4a"]
+    assert requests[1][1] - requests[0][1] >= delay
+    assert output.count("YouTube cooldown:") == 1
+    assert output.count("Cooldown ended; retrying interrupted work once.") == 1
+    assert output.count("Saved:") == 1
+    saved = list(destination.glob("*.mp3"))
+    assert len(saved) == 1
+    assert_real_mp3(saved[0])
+    events = read_events(environment)
+    failures = [event for event in events if event["code"] == expected_code]
+    assert len(failures) == 1
+    starts = [event for event in events if event["code"] == "cooldown_started"]
+    assert len(starts) == 1
+    assert starts[0]["retry_at_utc"] - failures[0]["ts_utc"] >= delay
+    assert json.loads(Path(environment["YTDL_TEST_CLOCK"]).read_text())["waited"] >= delay
+    with sqlite3.connect(environment["YTDL_TEST_SHARED"]) as connection:
+        generation, until = connection.execute("SELECT generation, until_utc FROM coordinator").fetchone()
+    assert generation == 1 and until == starts[0]["retry_at_utc"]
+    assert not list(destination.glob(".ytdl-*"))
+
+
+def test_terminal_second_http_block_stops_without_success(isolated_cli, media_server):
+    environment, destination = isolated_cli
+    info = json.loads(Path(environment["YTDL_TEST_METADATA"]).read_text())
+    block = {"status": 429, "retry_after": "600"}
+    with scripted_media(environment, media_server, {"/blocked.m4a": [block, block]}) as (base, requests):
+        use_audio_source(info, f"{base}/blocked.m4a")
+        write_playlist_payload(environment, info)
+        output = drive_cli(environment, [], ["--audio"], expected_status=1)
+    assert len(requests) == 2
+    assert requests[1][1] - requests[0][1] >= 600
+    assert "YouTube blocking recurred after cooldown; download stopped." in output
+    assert "Saved:" not in output and "Download complete" not in output
+    assert not list(destination.glob("*.mp3"))
+    assert not list(destination.glob(".ytdl-*"))
+    events = read_events(environment)
+    assert len([event for event in events if event["code"] == "http_error"]) == 2
+    assert any(event["code"] == "run_stopped" for event in events)
+    assert json.loads(Path(environment["YTDL_TEST_CLOCK"]).read_text())["waited"] == 600
+
+
+def test_terminal_failures_needs_no_url_tools_or_network(isolated_cli):
+    from ytdl.storage import SharedLog
+
+    environment, destination = isolated_cli
+    today = date.today()
+    timestamp = datetime.combine(today, time(12)).timestamp()
+    shared = SharedLog(Path(environment["YTDL_TEST_SHARED"]))
+    shared.append_event(
+        code="http_error", run_id="terminal-report", phase="media", http_status=429,
+        detail="HTTP 429", ts_utc=timestamp,
+    )
+    # Metadata access would fail, and no executable discovery can succeed.
+    Path(environment["YTDL_TEST_METADATA"]).unlink()
+    environment["PATH"] = str(destination / "no-tools")
+    output = drive_cli(
+        environment, [], ["--failures", today.isoformat()], url=False, expect_saved=False,
+    )
+    assert "timestamp\towner\trun\tjob\titem\tphase\tstatus\treason\tretry_at" in output
+    assert "terminal-report" in output and "429" in output
+    assert "Saved:" not in output and "Processing..." not in output
+    assert not destination.exists()
+    assert not Path(environment["YTDL_TEST_PRIVATE"]).exists()
+
+
+def test_terminal_interrupt_then_resume_preserves_completed_item(
+    playlist_cli, media_server,
+):
+    environment, destination, payload = playlist_cli
+    release_second = Event()
+    responses = {
+        "/one.m4a": [],
+        "/two.m4a": [{"status": 429, "retry_after": "600", "gate": release_second}],
+    }
+    with scripted_media(environment, media_server, responses) as (base, requests):
+        use_audio_source(payload["videos"][ID], f"{base}/one.m4a")
+        use_audio_source(payload["videos"][SECOND_ID], f"{base}/two.m4a")
+        write_playlist_payload(environment, payload)
+        environment["YTDL_TEST_REAL_WAIT"] = "1"
+        interrupted = False
+
+        def interrupt_after_publication(output, process):
+            nonlocal interrupted
+            if "Saved:" in output:
+                release_second.set()
+            if "YouTube cooldown:" in output and not interrupted:
+                interrupted = True
+                process.send_signal(signal.SIGINT)
+
+        try:
+            first = drive_cli(
+                environment, [], ["--audio"], url=PLAYLIST_URL, expected_status=130,
+                on_output=interrupt_after_publication,
+            )
+        finally:
+            release_second.set()
+        assert interrupted and "Saved:" in first
+        assert "Download complete" not in first
+        completed = destination / f"Fixture Artist - Silent Track One - {ID}.mp3"
+        original = completed.stat()
+        assert_real_mp3(completed)
+        environment.pop("YTDL_TEST_REAL_WAIT")
+        resumed = drive_cli(environment, [], ["--resume"], url=PLAYLIST_URL)
+    assert [path for path, _ in requests].count("/one.m4a") == 1
+    assert [path for path, _ in requests].count("/two.m4a") == 2
+    assert completed.stat().st_size == original.st_size
+    assert completed.stat().st_mtime_ns == original.st_mtime_ns
+    assert f"Saved: {completed}" not in resumed
+    assert re.search(r"(?:skipped\D*1|1\s+skipped)", resumed, re.IGNORECASE), resumed
+    assert_playlist_summary(resumed, total=2, succeeded=2, failed=0)
+    assert f"Download complete, media stored at {destination}" in resumed
+    assert set(destination.parent.iterdir()) == {destination}
+    assert set(destination.iterdir()) == {
+        completed, destination / f"Fixture Artist - Silent Track Two - {SECOND_ID}.mp3",
+    }
+    for path in destination.iterdir():
+        assert_real_mp3(path)
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_terminal_lazy_pagination_bot_reopens_once(
+    playlist_cli, media_server, repeat,
+):
+    environment, destination, payload = playlist_cli
+    payload["playlist"]["_test_late_bot"] = True
+    payload["playlist"]["_test_repeat_bot"] = repeat
+    read_fd, write_fd = os.pipe()
+    environment["YTDL_TEST_LISTING_FD"] = str(read_fd)
+    released = False
+
+    def release_listing_after_saved(output, process):
+        nonlocal released
+        if "Saved:" in output and not released:
+            released = True
+            os.write(write_fd, b"1")
+
+    try:
+        with scripted_media(environment, media_server, {}) as (base, requests):
+            use_audio_source(payload["videos"][ID], f"{base}/one.m4a")
+            use_audio_source(payload["videos"][SECOND_ID], f"{base}/two.m4a")
+            write_playlist_payload(environment, payload)
+            output = drive_cli(
+                environment, [], ["--audio"], url=PLAYLIST_URL,
+                expected_status=1 if repeat else 0, pass_fds=(read_fd,),
+                on_output=release_listing_after_saved,
+            )
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    assert released
+    attempts = Path(environment["YTDL_TEST_CLOCK"] + ".listings").read_text().splitlines()
+    assert attempts == ["1", "2"], output
+    assert [path for path, _ in requests].count("/one.m4a") == 1
+    first_path = destination / f"Fixture Artist - Silent Track One - {ID}.mp3"
+    assert output.count(f"Saved: {first_path}") == 1
+    assert_real_mp3(first_path)
+    assert set(destination.parent.iterdir()) == {destination}
+    if repeat:
+        assert "YouTube blocking recurred after cooldown; download stopped." in output
+        assert "Download complete" not in output
+        assert [path for path, _ in requests].count("/two.m4a") == 0
+    else:
+        assert_playlist_summary(output, total=2, succeeded=2, failed=0)
+        assert f"Download complete, media stored at {destination}" in output
+        second_path = destination / f"Fixture Artist - Silent Track Two - {SECOND_ID}.mp3"
+        assert_real_mp3(second_path)
+        assert set(destination.iterdir()) == {first_path, second_path}
+        assert [path for path, _ in requests].count("/two.m4a") == 1

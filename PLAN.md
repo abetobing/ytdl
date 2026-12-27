@@ -24,6 +24,15 @@ The command accepts one YouTube video or playlist URL. Validate the URL and retr
 - Create a fresh `~/Downloads/<playlist-name>/` directory after validating access. Sanitize the name, fall back to the playlist ID when needed, and append a numeric suffix if the directory already exists.
 - After every entry downloads successfully, print `Download complete, media stored at <directory-name>` with the full destination path. Keep partial-failure summaries distinct from full completion.
 
+## Cooldown and Durable Recovery
+
+- Keep yt-dlp's default User-Agent; do not rotate request identities or bypass challenges.
+- Pause YouTube requests across workers and participating local users for at least five minutes on HTTP 429, three HTTP 403 responses within 60 seconds, or confirmed CAPTCHA/bot-check responses. Honor longer `Retry-After` delays, retry interrupted work once, and stop on recurrent blocking.
+- Store transactional shared coordination and failure history in SQLite under the platform's system log directory: `/Library/Logs/ytdl` on macOS, `/var/log/ytdl` on Linux, or `%ProgramData%\ytdl\Logs` on Windows. Require administrator-provisioned group/ACL access; never run the downloader as root or silently use a per-user substitute.
+- Keep private resumable job state in the current user's state directory. `--resume` reuses the original directory and matching saved preferences, skips only verified completed files, and preserves existing media on interruption.
+- `--failures [YYYY-MM-DD]` inspects shared failures for the supplied local calendar day, defaulting to today, without a URL, network access, or media-tool dependencies.
+- Keep SQLite locks short, streaming requests guarded, and existing download/conversion resource limits intact. Reject external network downloader paths that cannot enforce the shared cooldown.
+
 ## Interactive Workflow
 
 1. **Choose media type:** prompt the user to select `video` or `audio`.

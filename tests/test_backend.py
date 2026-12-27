@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from yt_dlp.utils import DownloadError
 
-from ytdl import backend
+from ytdl import backend, transport
 from ytdl.models import AppError, Capabilities, Selection
 
 ID = "gFZhuyXWHR0"
@@ -80,11 +80,11 @@ def test_capability_failure_is_not_ignored():
                 backend.inspect_tools()
 
 
-def test_extracts_once_without_downloading(caps, metadata):
-    with patch.object(backend, "YoutubeDL") as factory:
+def test_extracts_once_without_downloading(caps, metadata, run_session):
+    with patch.object(transport, "GuardedYoutubeDL") as factory:
         client = factory.return_value.__enter__.return_value
         client.extract_info.return_value = metadata
-        assert backend.fetch_metadata("url", caps) == metadata
+        assert backend.fetch_metadata("url", caps, session=run_session) == metadata
         client.extract_info.assert_called_once_with("url", download=False)
         opts = factory.call_args.args[0]
         assert opts["noplaylist"] and not opts["ignoreerrors"]
@@ -96,42 +96,42 @@ def test_extracts_once_without_downloading(caps, metadata):
     {"live_status": "post_live"}, {"availability": "needs_auth"},
     {"availability": "private"}, {"id": "bad"}, {"formats": []},
 ])
-def test_rejects_unavailable_metadata(caps, metadata, changes):
+def test_rejects_unavailable_metadata(caps, metadata, changes, run_session):
     metadata.update(changes)
-    with patch.object(backend, "YoutubeDL") as factory:
+    with patch.object(transport, "GuardedYoutubeDL") as factory:
         factory.return_value.__enter__.return_value.extract_info.return_value = metadata
         with pytest.raises(AppError):
-            backend.fetch_metadata("url", caps)
+            backend.fetch_metadata("url", caps, session=run_session)
 
 
 @pytest.mark.parametrize("result", [None, {}])
-def test_missing_metadata(caps, result):
-    with patch.object(backend, "YoutubeDL") as factory:
+def test_missing_metadata(caps, result, run_session):
+    with patch.object(transport, "GuardedYoutubeDL") as factory:
         factory.return_value.__enter__.return_value.extract_info.return_value = result
         with pytest.raises(AppError, match="single available video"):
-            backend.fetch_metadata("url", caps)
+            backend.fetch_metadata("url", caps, session=run_session)
 
 
-def test_drm_and_storyboards_are_excluded(caps, metadata):
+def test_drm_and_storyboards_are_excluded(caps, metadata, run_session):
     metadata["formats"][0]["has_drm"] = True
     metadata["formats"].append({"format_id": "storyboard", "url": "https://example.test/image", "ext": "mhtml",
                                 "vcodec": "none", "acodec": "none"})
-    with patch.object(backend, "YoutubeDL") as factory:
+    with patch.object(transport, "GuardedYoutubeDL") as factory:
         factory.return_value.__enter__.return_value.extract_info.return_value = metadata
-        result = backend.fetch_metadata("url", caps)
+        result = backend.fetch_metadata("url", caps, session=run_session)
     assert [f["format_id"] for f in result["formats"]] == ["a"]
 
 
 @pytest.mark.parametrize("error", [DownloadError("unavailable"), OSError("network failed")])
-def test_extraction_failure(caps, error):
-    with patch.object(backend, "YoutubeDL") as factory:
+def test_extraction_failure(caps, error, run_session):
+    with patch.object(transport, "GuardedYoutubeDL") as factory:
         factory.return_value.__enter__.return_value.extract_info.side_effect = error
         with pytest.raises(AppError, match="Cannot retrieve video metadata"):
-            backend.fetch_metadata("url", caps)
+            backend.fetch_metadata("url", caps, session=run_session)
 
 
 def fake_download(factory, *, fail=False, interrupt=False):
-    def construct(opts):
+    def construct(opts, **kwargs):
         client = MagicMock()
         def process(info, download):
             if interrupt:
@@ -152,13 +152,13 @@ def fake_processor(command, report):
     Path(command[-1]).write_bytes(b"processed media")
 
 
-def test_exact_streams_and_safe_publication(caps, metadata, tmp_path):
+def test_exact_streams_and_safe_publication(caps, metadata, tmp_path, run_session):
     selection = Selection("video", "mp4", 360, None, tuple(metadata["formats"]))
     metadata["requested_formats"] = [metadata["formats"][0]]
     messages = []
-    with patch.object(backend, "YoutubeDL") as factory, patch.object(backend, "_run_processor", side_effect=fake_processor) as processor:
+    with patch.object(transport, "GuardedYoutubeDL") as factory, patch.object(backend, "_run_processor", side_effect=fake_processor) as processor:
         fake_download(factory)
-        result = backend.download(metadata, selection, tmp_path / "Downloads", caps, messages.append)
+        result = backend.download(metadata, selection, tmp_path / "Downloads", caps, messages.append, session=run_session)
     assert result.name == f"Channel - Clip - {ID}.mp4"
     assert result.read_bytes() == b"processed media"
     assert list(result.parent.iterdir()) == [result]
@@ -174,26 +174,26 @@ def test_exact_streams_and_safe_publication(caps, metadata, tmp_path):
 
 
 @pytest.mark.parametrize("failure", ["download", "processing", "publication", "interrupt"])
-def test_failures_leave_no_incomplete_file(caps, metadata, tmp_path, failure):
+def test_failures_leave_no_incomplete_file(caps, metadata, tmp_path, failure, run_session):
     selection = Selection("video", "mp4", 360, None, tuple(metadata["formats"]))
-    with patch.object(backend, "YoutubeDL") as factory, patch.object(backend, "_run_processor", side_effect=fake_processor), patch.object(backend, "publish_file", wraps=backend.publish_file) as publish:
+    with patch.object(transport, "GuardedYoutubeDL") as factory, patch.object(backend, "_run_processor", side_effect=fake_processor), patch.object(backend, "publish_file", wraps=backend.publish_file) as publish:
         fake_download(factory, fail=failure == "download", interrupt=failure == "interrupt")
         if failure == "processing":
             backend._run_processor.side_effect = AppError("FFmpeg processing failed")
         if failure == "publication":
             publish.side_effect = AppError("Cannot publish")
         with pytest.raises(KeyboardInterrupt if failure == "interrupt" else AppError):
-            backend.download(metadata, selection, tmp_path / "Downloads", caps, lambda _: None)
+            backend.download(metadata, selection, tmp_path / "Downloads", caps, lambda _: None, session=run_session)
     assert list((tmp_path / "Downloads").iterdir()) == []
 
 
-def test_unwritable_destination_fails_before_download(caps, metadata, tmp_path):
+def test_unwritable_destination_fails_before_download(caps, metadata, tmp_path, run_session):
     destination = tmp_path / "not-a-directory"
     destination.write_text("keep")
     selection = Selection("video", "mp4", 360, None, tuple(metadata["formats"]))
-    with patch.object(backend, "YoutubeDL") as factory:
+    with patch.object(transport, "GuardedYoutubeDL") as factory:
         with pytest.raises(AppError, match="destination|download", check=lambda e: "not-a-directory" in str(e)):
-            backend.download(metadata, selection, destination, caps, lambda _: None)
+            backend.download(metadata, selection, destination, caps, lambda _: None, session=run_session)
         factory.assert_not_called()
     assert destination.read_text() == "keep"
 
@@ -205,14 +205,14 @@ def test_unwritable_destination_fails_before_download(caps, metadata, tmp_path):
     ("flac", None, "flac", 44100, 2, ["-c:a", "copy"]),
     ("m4a", 192, "aac", 48000, 2, ["-b:a", "192k"]),
 ])
-def test_audio_arguments(caps, metadata, tmp_path, extension, bitrate, codec, rate, channels, expected):
+def test_audio_arguments(caps, metadata, tmp_path, extension, bitrate, codec, rate, channels, expected, run_session):
     selection = Selection("audio", extension, None, bitrate, (metadata["formats"][1],))
     probe = {"streams": [{"codec_name": codec, "sample_rate": str(rate), "channels": channels, "channel_layout": "5.1" if channels > 2 else "stereo"}]}
     rates = "48000 24000 16000 12000 8000" if extension == "opus" else "48000 44100 32000 24000 22050 16000 12000 11025 8000"
     encoder_help = f"Supported sample rates: {rates}\nSupported channel layouts: mono stereo\n"
-    with patch.object(backend, "YoutubeDL") as factory, patch.object(backend, "_run_processor", side_effect=fake_processor) as processor, patch.object(backend.subprocess, "run", side_effect=[MagicMock(stdout=json.dumps(probe)), MagicMock(stdout=encoder_help, stderr="")]):
+    with patch.object(transport, "GuardedYoutubeDL") as factory, patch.object(backend, "_run_processor", side_effect=fake_processor) as processor, patch.object(backend.subprocess, "run", side_effect=[MagicMock(stdout=json.dumps(probe)), MagicMock(stdout=encoder_help, stderr="")]):
         fake_download(factory)
-        result = backend.download(metadata, selection, tmp_path, caps, lambda _: None)
+        result = backend.download(metadata, selection, tmp_path, caps, lambda _: None, session=run_session)
     command = processor.call_args.args[0]
     assert result.suffix == f".{extension}"
     assert "-vn" in command and "0:a:0" in command
@@ -279,18 +279,18 @@ def test_cancellation_during_processing_terminates_child():
         assert process.communicate.call_count == 2
 
 
-def test_pre_cancelled_download_creates_no_files(caps, metadata, tmp_path):
+def test_pre_cancelled_download_creates_no_files(caps, metadata, tmp_path, run_session):
     cancel = Event()
     cancel.set()
     selection = Selection("video", "mp4", 360, None, tuple(metadata["formats"]))
-    with patch.object(backend, "YoutubeDL") as factory:
+    with patch.object(transport, "GuardedYoutubeDL") as factory:
         with pytest.raises(CancelledError):
-            backend.download(metadata, selection, tmp_path / "Downloads", caps, lambda _: None, cancel=cancel)
+            backend.download(metadata, selection, tmp_path / "Downloads", caps, lambda _: None, cancel=cancel, session=run_session)
     factory.assert_not_called()
     assert not (tmp_path / "Downloads").exists()
 
 
-def test_parallel_downloads_serialize_cpu_processing(caps, metadata, tmp_path):
+def test_parallel_downloads_serialize_cpu_processing(caps, metadata, tmp_path, run_session):
     state = {"active": 0, "peak": 0, "ready": 0}
     lock = Lock()
     both_ready = Event()
@@ -315,10 +315,10 @@ def test_parallel_downloads_serialize_cpu_processing(caps, metadata, tmp_path):
             with lock:
                 state["active"] -= 1
 
-    with patch.object(backend, "YoutubeDL") as factory, patch.object(backend, "_run_processor", side_effect=process):
+    with patch.object(transport, "GuardedYoutubeDL") as factory, patch.object(backend, "_run_processor", side_effect=process):
         fake_download(factory)
         with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(backend.download, metadata, selection, tmp_path / str(index), caps, report) for index in range(2)]
+            futures = [pool.submit(backend.download, metadata, selection, tmp_path / str(index), caps, report, session=run_session) for index in range(2)]
             try:
                 assert both_ready.wait(2), "both downloads should finish before processing is released"
             finally:
@@ -329,18 +329,18 @@ def test_parallel_downloads_serialize_cpu_processing(caps, metadata, tmp_path):
     assert not list(tmp_path.glob("**/.ytdl-*"))
 
 
-def test_cancellation_while_waiting_for_processing_slot(caps, metadata, tmp_path):
+def test_cancellation_while_waiting_for_processing_slot(caps, metadata, tmp_path, run_session):
     cancel = Event()
     ready = Event()
     selection = Selection("video", "mp4", 360, None, tuple(metadata["formats"]))
-    with patch.object(backend, "YoutubeDL") as factory, patch.object(backend, "_run_processor") as processor:
+    with patch.object(transport, "GuardedYoutubeDL") as factory, patch.object(backend, "_run_processor") as processor:
         fake_download(factory)
         with backend._PROCESSING:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(
-                    backend.download, metadata, selection, tmp_path, caps,
+                    backend.download, metadata, selection, tmp_path / "media", caps,
                     lambda message: ready.set() if message == "Processing..." else None,
-                    cancel=cancel,
+                    cancel=cancel, session=run_session,
                 )
                 try:
                     assert ready.wait(2)
@@ -349,4 +349,4 @@ def test_cancellation_while_waiting_for_processing_slot(caps, metadata, tmp_path
                 with pytest.raises(CancelledError):
                     future.result(timeout=2)
         processor.assert_not_called()
-    assert list(tmp_path.iterdir()) == []
+    assert list((tmp_path / "media").iterdir()) == []

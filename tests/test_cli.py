@@ -1,9 +1,10 @@
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from ytdl import cli
+from ytdl import cli, storage
 from ytdl.models import AppError, Capabilities
 
 URL = "https://www.youtube.com/watch?v=gFZhuyXWHR0"
@@ -14,6 +15,13 @@ INFO = {"id": "gFZhuyXWHR0", "channel": "Channel", "title": "Clip", "formats": [
 CAPS = Capabilities("ffmpeg", "ffprobe", "deno",
                     frozenset({"libmp3lame", "pcm_s24le", "flac", "aac", "libopus"}),
                     frozenset({"aac"}), frozenset({"mp4", "matroska", "mp3", "wav", "flac", "ipod", "opus"}))
+
+
+def save_download(info, selection, destination, capabilities, report, *, session, cancel=None):
+    destination.mkdir(parents=True, exist_ok=True)
+    path = destination / f"{info['id']}.{selection.extension}"
+    path.write_bytes(b"local test media")
+    return path
 
 
 @pytest.mark.parametrize("inputs,expected", [(["", "0", "9", "unknown", "²", "2"], "audio"), ([" AuDiO "], "audio"), (["1"], "video")])
@@ -29,9 +37,11 @@ def test_reprompts_invalid_choices(inputs, expected, capsys):
     (["audio", "wav"], "audio", "wav", None, None),
     (["audio", "flac"], "audio", "flac", None, None),
 ])
-def test_full_prompt_order_and_actual_saved_path(inputs, kind, ext, quality, prompt, tmp_path, capsys):
-    result = tmp_path / f"Channel - Clip - gFZhuyXWHR0 (1).{ext}"
-    with patch.object(cli, "inspect_tools", return_value=CAPS), patch.object(cli, "fetch_metadata", return_value=INFO), patch.object(cli, "download", return_value=result) as download, patch.object(Path, "home", return_value=tmp_path), patch("builtins.input", side_effect=inputs) as input_mock:
+def test_full_prompt_order_and_actual_saved_path(inputs, kind, ext, quality, prompt, capsys):
+    result = Path.home() / "Downloads" / f"Channel - Clip - gFZhuyXWHR0 (1).{ext}"
+    result.parent.mkdir(parents=True)
+    result.write_bytes(b"local test media")
+    with patch.object(cli, "inspect_tools", return_value=CAPS), patch.object(cli, "fetch_metadata", return_value=INFO), patch.object(cli, "download", return_value=result) as download, patch("builtins.input", side_effect=inputs) as input_mock:
         assert cli.main([URL]) == 0
     output = capsys.readouterr().out
     assert output.index("Media type") < output.index("Output format") < output.index("Downloading") < output.index("Saved:")
@@ -45,7 +55,7 @@ def test_full_prompt_order_and_actual_saved_path(inputs, kind, ext, quality, pro
     assert input_mock.call_count == len(inputs)
     selection = download.call_args.args[1]
     assert (selection.kind, selection.extension, selection.height if kind == "video" else selection.bitrate) == (kind, ext, quality)
-    assert download.call_args.args[2] == tmp_path / "Downloads"
+    assert download.call_args.args[2] == Path.home() / "Downloads"
     assert f"Saved: {result}" in output
 
 
@@ -79,7 +89,7 @@ def test_runtime_errors_never_report_success(stage, capsys):
 
 def test_unavailable_branch_returns_to_media_menu(capsys):
     audio_only = dict(INFO, formats=[INFO["formats"][1]])
-    with patch.object(cli, "inspect_tools", return_value=CAPS), patch.object(cli, "fetch_metadata", return_value=audio_only), patch.object(cli, "download", return_value=Path("/saved.wav")), patch("builtins.input", side_effect=["video", "audio", "wav"]):
+    with patch.object(cli, "inspect_tools", return_value=CAPS), patch.object(cli, "fetch_metadata", return_value=audio_only), patch.object(cli, "download", side_effect=save_download), patch("builtins.input", side_effect=["video", "audio", "wav"]):
         assert cli.main([URL]) == 0
     output = capsys.readouterr().out
     assert "Choose audio instead" in output
@@ -120,9 +130,11 @@ def test_no_compatible_formats_fails(capsys):
     (["--video", "-r", "1080"], "video", "mp4", 1080),
     (["--video", "--format=mkv"], "video", "mkv", 1080),
 ])
-def test_explicit_arguments_download_exact_quality_without_input(arguments, kind, extension, quality, tmp_path, capsys):
+def test_explicit_arguments_download_exact_quality_without_input(arguments, kind, extension, quality, capsys):
     info = dict(INFO, formats=[*INFO["formats"], dict(INFO["formats"][0], format_id="hd", height=1080)])
-    saved = tmp_path / f"Channel - Clip - gFZhuyXWHR0.{extension}"
+    saved = Path.home() / "Downloads" / f"Channel - Clip - gFZhuyXWHR0.{extension}"
+    saved.parent.mkdir(parents=True)
+    saved.write_bytes(b"local test media")
     with patch.object(cli, "inspect_tools", return_value=CAPS), patch.object(cli, "fetch_metadata", return_value=info), patch.object(cli, "download", return_value=saved) as download, patch("builtins.input", side_effect=AssertionError("Unexpected prompt")) as input_mock:
         assert cli.main([URL, *arguments]) == 0
     selection = download.call_args.args[1]
@@ -217,7 +229,7 @@ def test_video_shortcut_selects_highest_compatible_height_under_default(heights,
         *(dict(video, height=height, format_id=f"v{height}") for height in heights),
         INFO["formats"][1],
     ])
-    with patch.object(cli, "inspect_tools", return_value=CAPS), patch.object(cli, "fetch_metadata", return_value=info), patch.object(cli, "download", return_value=Path("/saved.mp4")) as download, patch("builtins.input", side_effect=AssertionError("Unexpected prompt")) as input_mock:
+    with patch.object(cli, "inspect_tools", return_value=CAPS), patch.object(cli, "fetch_metadata", return_value=info), patch.object(cli, "download", side_effect=save_download) as download, patch("builtins.input", side_effect=AssertionError("Unexpected prompt")) as input_mock:
         assert cli.main([URL, *arguments]) == 0
     selection = download.call_args.args[1]
     assert selection.height == expected
@@ -238,3 +250,82 @@ def test_video_shortcut_rejects_sources_only_above_default(capsys):
     assert "Saved:" not in output.out
     download.assert_not_called()
     input_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--failures", "2025-02-29"],
+    ["--failures", "2025-2-03"],
+    ["--failures", "not-a-date"],
+    ["--failures", "2025-12-31", URL],
+    ["--failures", "2025-12-31", "--resume"],
+    ["--failures", "2025-12-31", "--audio"],
+    ["--failures", "2025-12-31", "--format=wav"],
+    ["--failures", "2025-12-31", "--bitrate=192"],
+    ["--failures", "2025-12-31", "--resolution=1080"],
+])
+def test_failures_invalid_or_mixed_arguments_fail_before_tools(arguments, capsys):
+    with patch.object(cli, "inspect_tools") as inspect, patch.object(cli, "fetch_metadata") as fetch, patch.object(cli, "download") as download:
+        assert cli.main(arguments) == 2
+    assert capsys.readouterr().err
+    inspect.assert_not_called()
+    fetch.assert_not_called()
+    download.assert_not_called()
+
+
+def test_failures_report_selects_local_calendar_day_without_network(capsys):
+    day = date(2025, 11, 12)
+    start = datetime.combine(day, time.min).timestamp()
+    end = datetime.combine(day + timedelta(days=1), time.min).timestamp()
+    shared = storage.SharedLog(storage.shared_log_path())
+    for timestamp, code, reason in [
+        (start - 0.001, "http_error", "previous day"),
+        (start, "http_error", "request failed at midnight"),
+        (end - 0.001, "item_failed", "last item failed"),
+        (end, "run_stopped", "next day"),
+    ]:
+        shared.append_event(
+            code=code, run_id="report-run", job_id="report-job",
+            item_key="1:gFZhuyXWHR0", owner="test-owner", phase="media",
+            http_status=429 if code == "http_error" else None,
+            detail=reason, ts_utc=timestamp,
+        )
+    with patch.object(cli, "inspect_tools") as inspect, patch.object(cli, "fetch_metadata") as fetch, patch.object(cli, "download") as download:
+        assert cli.main(["--failures", day.isoformat()]) == 0
+    output = capsys.readouterr()
+    assert not output.err
+    assert output.out.splitlines()[0] == "timestamp\towner\trun\tjob\titem\tphase\tstatus\treason\tretry_at"
+    rows = [line.split("\t") for line in output.out.splitlines()[1:] if "\t" in line]
+    assert len(rows) == 2
+    assert all(len(row) == 9 for row in rows)
+    assert all(row[1:6] == ["test-owner", "report-run", "report-job", "1:gFZhuyXWHR0", "media"] for row in rows)
+    assert rows[0][7] == "request failed at midnight"
+    assert rows[1][7] == "last item failed"
+    assert "previous day" not in output.out and "next day" not in output.out
+    inspect.assert_not_called()
+    fetch.assert_not_called()
+    download.assert_not_called()
+
+
+@pytest.mark.parametrize("arguments,day", [
+    (["--failures"], date.today().isoformat()),
+    (["--failures", "2025-11-12"], "2025-11-12"),
+])
+def test_failures_empty_history_does_not_require_tools(arguments, day, capsys):
+    storage.SharedLog(storage.shared_log_path())
+    with patch.object(cli, "inspect_tools") as inspect, patch.object(cli, "fetch_metadata") as fetch:
+        assert cli.main(arguments) == 0
+    assert f"No failures recorded for {day}." in capsys.readouterr().out
+    inspect.assert_not_called()
+    fetch.assert_not_called()
+
+
+def test_failures_missing_database_is_not_an_empty_history(monkeypatch, tmp_path, capsys):
+    missing = tmp_path / "unprovisioned" / "ytdl.sqlite3"
+    monkeypatch.setattr(storage, "shared_log_path", lambda: missing)
+    with patch.object(cli, "inspect_tools") as inspect, patch.object(cli, "fetch_metadata") as fetch:
+        assert cli.main(["--failures", "2025-11-12"]) == 1
+    output = capsys.readouterr()
+    assert str(missing) in output.err
+    assert "No failures recorded" not in output.out
+    inspect.assert_not_called()
+    fetch.assert_not_called()

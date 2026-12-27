@@ -1,12 +1,13 @@
 from concurrent.futures import CancelledError
 from contextlib import contextmanager
+from pathlib import Path
 from threading import Event, Lock, Thread, current_thread, main_thread
 from unittest.mock import Mock
 
 import pytest
 from yt_dlp.utils import DownloadError
 
-from ytdl import playlists
+from ytdl import playlists, transport
 from ytdl.models import AppError, BulkResult, Capabilities, DownloadRequest, Selection
 
 IDS = ("aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc", "ddddddddddd")
@@ -21,21 +22,31 @@ def caps():
 
 
 @pytest.fixture
-def pipeline(monkeypatch, tmp_path):
+def destination(run_session):
+    path = Path.home() / "Downloads" / "playlist"
+    path.mkdir(parents=True)
+    run_session.set_destination(path)
+    return path
+
+
+@pytest.fixture
+def pipeline(monkeypatch):
     metadata = {
         video_id: {"id": video_id, "title": f"Clip {index}", "formats": []}
         for index, video_id in enumerate(IDS)
     }
-    fetch = Mock(side_effect=lambda url, capabilities: metadata[url.rsplit("=", 1)[1]])
+    fetch = Mock(side_effect=lambda url, capabilities, *, session: metadata[url.rsplit("=", 1)[1]])
     select = Mock(side_effect=lambda info, capabilities, request: Selection(
         request.kind, request.extension,
         request.quality if request.kind == "video" else None,
         request.quality if request.kind == "audio" else None, (),
     ))
 
-    def save(info, selection, destination, capabilities, report, *, cancel):
+    def save(info, selection, destination, capabilities, report, *, session, cancel):
         report("Processing...")
-        return destination / f"{info['id']}.{selection.extension}"
+        path = destination / f"{info['id']}.{selection.extension}"
+        path.write_bytes(b"local test media")
+        return path
 
     download = Mock(side_effect=save)
     monkeypatch.setattr(playlists.backend, "fetch_metadata", fetch)
@@ -52,7 +63,7 @@ def listing(monkeypatch, info=None, *, error=None):
     extractor.extract_info.return_value = info
 
     @contextmanager
-    def session(options):
+    def client_factory(options, **kwargs):
         state["options"] = options
         state["open"] = True
         try:
@@ -60,13 +71,13 @@ def listing(monkeypatch, info=None, *, error=None):
         finally:
             state["open"] = False
 
-    monkeypatch.setattr(playlists.backend, "YoutubeDL", session)
+    monkeypatch.setattr(transport, "GuardedYoutubeDL", client_factory)
     return state, extractor
 
 
 @pytest.mark.parametrize("availability", ["public", "unlisted", None])
 @pytest.mark.parametrize("kind", ["playlist", "multi_video"])
-def test_accessible_listing_stays_open_and_lazy(monkeypatch, caps, availability, kind):
+def test_accessible_listing_stays_open_and_lazy(monkeypatch, caps, availability, kind, run_session):
     visited = []
     state = None
 
@@ -79,7 +90,7 @@ def test_accessible_listing_stays_open_and_lazy(monkeypatch, caps, availability,
     state, extractor = listing(monkeypatch, {
         "_type": kind, "availability": availability, "entries": entries(),
     })
-    with playlists.open_playlist(URL, caps) as info:
+    with playlists.open_playlist(URL, caps, session=run_session) as info:
         assert visited == [IDS[0]]
         assert state["open"]
         assert next(info["entries"]) == {"id": IDS[0]}
@@ -100,13 +111,13 @@ def test_accessible_listing_stays_open_and_lazy(monkeypatch, caps, availability,
 @pytest.mark.parametrize("availability", [
     "private", "needs_auth", "premium_only", "subscriber_only", "needs_subscription",
 ])
-def test_private_metadata_has_exact_error(monkeypatch, caps, availability):
+def test_private_metadata_has_exact_error(monkeypatch, caps, availability, run_session):
     state, _ = listing(monkeypatch, {
         "_type": "playlist", "availability": availability,
         "entries": iter([{"id": IDS[0]}]),
     })
     with pytest.raises(AppError) as error:
-        with playlists.open_playlist(URL, caps):
+        with playlists.open_playlist(URL, caps, session=run_session):
             pytest.fail("Restricted playlists must not be opened")
     assert str(error.value) == PRIVATE
     assert not state["open"]
@@ -116,10 +127,10 @@ def test_private_metadata_has_exact_error(monkeypatch, caps, availability):
     "ERROR: This playlist is private", "Sign in to view this playlist",
     "Authentication required", "This playlist is members-only",
 ])
-def test_private_download_error_has_exact_error(monkeypatch, caps, message):
+def test_private_download_error_has_exact_error(monkeypatch, caps, message, run_session):
     state, _ = listing(monkeypatch, error=DownloadError(message))
     with pytest.raises(AppError) as error:
-        with playlists.open_playlist(URL, caps):
+        with playlists.open_playlist(URL, caps, session=run_session):
             pytest.fail("Inaccessible playlists must not be opened")
     assert str(error.value) == PRIVATE
     assert not state["open"]
@@ -130,10 +141,10 @@ def test_private_download_error_has_exact_error(monkeypatch, caps, message):
     DownloadError("This playlist does not exist"),
     DownloadError("This playlist has been deleted"), OSError("Network unreachable"),
 ])
-def test_network_and_missing_playlist_are_not_labeled_private(monkeypatch, caps, error):
+def test_network_and_missing_playlist_are_not_labeled_private(monkeypatch, caps, error, run_session):
     listing(monkeypatch, error=error)
     with pytest.raises(AppError) as raised:
-        with playlists.open_playlist(URL, caps):
+        with playlists.open_playlist(URL, caps, session=run_session):
             pytest.fail("Failed extraction must not yield a playlist")
     assert str(error) in str(raised.value)
     assert PRIVATE not in str(raised.value)
@@ -143,47 +154,47 @@ def test_network_and_missing_playlist_are_not_labeled_private(monkeypatch, caps,
     None, {}, {"_type": "video", "id": IDS[0]},
     {"_type": "playlist", "entries": []}, {"_type": "playlist"},
 ])
-def test_invalid_and_empty_listing_fails_before_downloads(monkeypatch, caps, info):
+def test_invalid_and_empty_listing_fails_before_downloads(monkeypatch, caps, info, run_session):
     state, _ = listing(monkeypatch, info)
     with pytest.raises(AppError):
-        with playlists.open_playlist(URL, caps):
+        with playlists.open_playlist(URL, caps, session=run_session):
             pytest.fail("Empty or invalid playlists must not start downloads")
     assert not state["open"]
 
 
 @pytest.mark.parametrize("error", [DownloadError("network timed out"), DownloadError("private playlist")])
-def test_first_page_failure_is_translated_and_closed(monkeypatch, caps, error):
+def test_first_page_failure_is_translated_and_closed(monkeypatch, caps, error, run_session):
     def entries():
         raise error
         yield
 
     state, _ = listing(monkeypatch, {"_type": "playlist", "entries": entries()})
     with pytest.raises(AppError) as raised:
-        with playlists.open_playlist(URL, caps):
+        with playlists.open_playlist(URL, caps, session=run_session):
             pytest.fail("Pagination failed before the first entry")
     assert (str(raised.value) == PRIVATE) == ("private" in str(error))
     assert not state["open"]
 
 
-def test_lazy_later_page_failure_is_translated(monkeypatch, caps):
+def test_lazy_later_page_failure_is_translated(monkeypatch, caps, run_session):
     def entries():
         yield {"id": IDS[0]}
         raise DownloadError("API page timed out")
 
     state, _ = listing(monkeypatch, {"_type": "playlist", "entries": entries()})
-    with playlists.open_playlist(URL, caps) as info:
+    with playlists.open_playlist(URL, caps, session=run_session) as info:
         assert next(info["entries"])["id"] == IDS[0]
         with pytest.raises(AppError, match="API page timed out"):
             next(info["entries"])
     assert not state["open"]
 
 
-def test_safe_canonical_ids_ignore_attacker_urls(caps, pipeline, tmp_path):
+def test_safe_canonical_ids_ignore_attacker_urls(caps, pipeline, destination, run_session):
     _, fetch, _, download = pipeline
     entries = [{"id": video_id, "url": "https://attacker.invalid/secret", "_type": "url"} for video_id in IDS]
     choose = Mock(side_effect=AssertionError("Flags must not prompt"))
     reports = []
-    result = playlists.download_playlist({"entries": iter(entries)}, caps, tmp_path, REQUEST, choose, reports.append)
+    result = playlists.download_playlist({"entries": iter(entries)}, caps, destination, REQUEST, choose, reports.append, session=run_session)
     assert result == BulkResult(4, 4, 0)
     assert {call.args[0] for call in fetch.call_args_list} == {
         f"https://www.youtube.com/watch?v={video_id}" for video_id in IDS
@@ -195,14 +206,14 @@ def test_safe_canonical_ids_ignore_attacker_urls(caps, pipeline, tmp_path):
     choose.assert_not_called()
 
 
-def test_bad_entries_and_item_errors_do_not_stop_remaining_items(caps, pipeline, tmp_path):
+def test_bad_entries_and_item_errors_do_not_stop_remaining_items(caps, pipeline, destination, run_session):
     metadata, fetch, select, download = pipeline
     good_fetch = fetch.side_effect
 
-    def resolve(url, capabilities):
+    def resolve(url, capabilities, *, session):
         if url.endswith(IDS[1]):
             raise AppError("Video no longer exists")
-        return good_fetch(url, capabilities)
+        return good_fetch(url, capabilities, session=session)
 
     fetch.side_effect = resolve
     good_select = select.side_effect
@@ -221,7 +232,7 @@ def test_bad_entries_and_item_errors_do_not_stop_remaining_items(caps, pipeline,
         {"id": IDS[1]}, {"id": IDS[2]}, {"id": IDS[3]},
     ]
     reports = []
-    result = playlists.download_playlist({"entries": iter(entries)}, caps, tmp_path, REQUEST, Mock(), reports.append)
+    result = playlists.download_playlist({"entries": iter(entries)}, caps, destination, REQUEST, Mock(), reports.append, session=run_session)
     assert result == BulkResult(8, 1, 7)
     assert fetch.call_count == 3
     assert download.call_count == 1
@@ -230,7 +241,7 @@ def test_bad_entries_and_item_errors_do_not_stop_remaining_items(caps, pipeline,
     assert any(report.startswith("[8] Saved: ") for report in reports)
 
 
-def test_download_failure_reports_actual_cause_and_continues(caps, pipeline, tmp_path):
+def test_download_failure_reports_actual_cause_and_continues(caps, pipeline, destination, run_session):
     _, _, _, download = pipeline
     save = download.side_effect
 
@@ -243,15 +254,15 @@ def test_download_failure_reports_actual_cause_and_continues(caps, pipeline, tmp
     reports = []
     result = playlists.download_playlist(
         {"entries": iter({"id": video_id} for video_id in IDS[:2])},
-        caps, tmp_path, REQUEST, Mock(), reports.append,
-    )
+        caps, destination, REQUEST, Mock(), reports.append,
+     session=run_session)
     assert result == BulkResult(2, 1, 1)
     assert "[1] Error: Cannot publish media: disk full" in reports
     assert not any(report.startswith("[1] Saved: ") for report in reports)
     assert any(report.startswith("[2] Saved: ") for report in reports)
 
 
-def test_interactive_chooses_once_on_main_thread_and_reuses_metadata(caps, pipeline, tmp_path):
+def test_interactive_chooses_once_on_main_thread_and_reuses_metadata(caps, pipeline, destination, run_session):
     metadata, fetch, _, download = pipeline
     chosen = []
 
@@ -265,8 +276,8 @@ def test_interactive_chooses_once_on_main_thread_and_reuses_metadata(caps, pipel
     result = playlists.download_playlist(
         {"entries": iter([None, {"id": IDS[0], "availability": "private"},
                           {"id": IDS[1]}, {"id": IDS[2]}])},
-        caps, tmp_path, None, choose, reports.append,
-    )
+        caps, destination, None, choose, reports.append,
+     session=run_session)
     assert result == BulkResult(4, 2, 2)
     assert chosen == [metadata[IDS[1]]]
     assert fetch.call_count == 2
@@ -274,14 +285,14 @@ def test_interactive_chooses_once_on_main_thread_and_reuses_metadata(caps, pipel
     assert sum("Error: " in report for report in reports) == 2
 
 
-def test_interactive_all_unavailable_never_prompts(caps, pipeline, tmp_path):
+def test_interactive_all_unavailable_never_prompts(caps, pipeline, destination, run_session):
     _, fetch, _, download = pipeline
     choose = Mock(side_effect=AssertionError("No usable metadata exists"))
     reports = []
     result = playlists.download_playlist(
         {"entries": iter([None, {"id": IDS[0], "title": "[Deleted video]"}])},
-        caps, tmp_path, None, choose, reports.append,
-    )
+        caps, destination, None, choose, reports.append,
+     session=run_session)
     assert result == BulkResult(2, 0, 2)
     choose.assert_not_called()
     fetch.assert_not_called()
@@ -290,7 +301,7 @@ def test_interactive_all_unavailable_never_prompts(caps, pipeline, tmp_path):
 
 
 @pytest.mark.parametrize("cpu_count,expected", [(8, 2), (2, 2), (1, 1), (None, 1)])
-def test_enumeration_and_pending_downloads_are_bounded(monkeypatch, caps, pipeline, tmp_path, cpu_count, expected):
+def test_enumeration_and_pending_downloads_are_bounded(monkeypatch, caps, pipeline, destination, cpu_count, expected, run_session):
     _, _, _, download = pipeline
     monkeypatch.setattr(playlists.os, "cpu_count", lambda: cpu_count)
     release = Event()
@@ -336,8 +347,8 @@ def test_enumeration_and_pending_downloads_are_bounded(monkeypatch, caps, pipeli
     def run():
         try:
             results.append(playlists.download_playlist(
-                {"entries": entries()}, caps, tmp_path, REQUEST, Mock(), lambda text: None,
-            ))
+                {"entries": entries()}, caps, destination, REQUEST, Mock(), lambda text: None,
+             session=run_session))
         except BaseException as error:
             errors.append(error)
 
@@ -358,7 +369,7 @@ def test_enumeration_and_pending_downloads_are_bounded(monkeypatch, caps, pipeli
 
 @pytest.mark.parametrize("interactive", [False, True])
 @pytest.mark.parametrize("error", [AppError("Next playlist page failed"), DownloadError("API page timed out")])
-def test_pagination_failure_counts_failure_and_drains_active_downloads(caps, pipeline, tmp_path, interactive, error):
+def test_pagination_failure_counts_failure_and_drains_active_downloads(caps, pipeline, destination, interactive, error, run_session):
     _, _, _, download = pipeline
 
     def entries():
@@ -368,16 +379,16 @@ def test_pagination_failure_counts_failure_and_drains_active_downloads(caps, pip
 
     reports = []
     result = playlists.download_playlist(
-        {"entries": entries()}, caps, tmp_path, None if interactive else REQUEST,
+        {"entries": entries()}, caps, destination, None if interactive else REQUEST,
         lambda info: REQUEST, reports.append,
-    )
+     session=run_session)
     assert result == BulkResult(3, 2, 1)
     assert download.call_count == 2
     assert sum("Saved: " in report for report in reports) == 2
     assert any("Playlist enumeration failed" in report and str(error) in report for report in reports)
 
 
-def test_interactive_pagination_failure_before_accessible_entry_is_not_success(caps, pipeline, tmp_path):
+def test_interactive_pagination_failure_before_accessible_entry_is_not_success(caps, pipeline, destination, run_session):
     _, _, _, download = pipeline
 
     def entries():
@@ -385,13 +396,13 @@ def test_interactive_pagination_failure_before_accessible_entry_is_not_success(c
         raise AppError("Cannot load the next page")
 
     choose = Mock()
-    result = playlists.download_playlist({"entries": entries()}, caps, tmp_path, None, choose, lambda text: None)
+    result = playlists.download_playlist({"entries": entries()}, caps, destination, None, choose, lambda text: None, session=run_session)
     assert result == BulkResult(2, 0, 2)
     choose.assert_not_called()
     download.assert_not_called()
 
 
-def test_default_video_fallback_is_per_item_and_reported(caps, pipeline, tmp_path):
+def test_default_video_fallback_is_per_item_and_reported(caps, pipeline, destination, run_session):
     metadata, _, select, download = pipeline
     request = DownloadRequest("video", "mp4", 1080, allow_lower=True)
     metadata[IDS[0]]["height"] = 1080
@@ -402,8 +413,8 @@ def test_default_video_fallback_is_per_item_and_reported(caps, pipeline, tmp_pat
     reports = []
     result = playlists.download_playlist(
         {"entries": iter({"id": video_id} for video_id in IDS[:2])},
-        caps, tmp_path, request, Mock(), reports.append,
-    )
+        caps, destination, request, Mock(), reports.append,
+     session=run_session)
     assert result == BulkResult(2, 2, 0)
     assert {call.args[1].height for call in download.call_args_list} == {1080, 360}
     assert all(call.args[2] is request for call in select.call_args_list)
@@ -411,7 +422,7 @@ def test_default_video_fallback_is_per_item_and_reported(caps, pipeline, tmp_pat
     assert not any(report.startswith("[1] Using ") for report in reports)
 
 
-def test_keyboard_interrupt_cancels_and_joins_workers(monkeypatch, caps, pipeline, tmp_path):
+def test_keyboard_interrupt_cancels_and_joins_workers(monkeypatch, caps, pipeline, destination, run_session):
     _, _, _, download = pipeline
     started = Event()
     lock = Lock()
@@ -420,7 +431,7 @@ def test_keyboard_interrupt_cancels_and_joins_workers(monkeypatch, caps, pipelin
     events = []
     reports = []
 
-    def cancellable_save(info, selection, destination, capabilities, report, *, cancel):
+    def cancellable_save(info, selection, destination, capabilities, report, *, session, cancel):
         nonlocal active
         with lock:
             events.append(cancel)
@@ -442,8 +453,8 @@ def test_keyboard_interrupt_cancels_and_joins_workers(monkeypatch, caps, pipelin
     with pytest.raises(KeyboardInterrupt):
         playlists.download_playlist(
             {"entries": iter({"id": video_id} for video_id in IDS)},
-            caps, tmp_path, REQUEST, Mock(), reports.append,
-        )
+            caps, destination, REQUEST, Mock(), reports.append,
+         session=run_session)
     assert len(stopped) == 2
     assert len(events) == 2 and events[0] is events[1]
     assert events[0].is_set()
@@ -455,19 +466,19 @@ def test_keyboard_interrupt_cancels_and_joins_workers(monkeypatch, caps, pipelin
     {"id": IDS[0], "availability": "deleted"},
     {"id": IDS[0], "_type": "unavailable"},
 ])
-def test_known_unavailable_entries_do_not_fetch_metadata(caps, pipeline, tmp_path, entry):
+def test_known_unavailable_entries_do_not_fetch_metadata(caps, pipeline, destination, entry, run_session):
     _, fetch, _, download = pipeline
     reports = []
     result = playlists.download_playlist(
-        {"entries": iter([entry])}, caps, tmp_path, REQUEST, Mock(), reports.append,
-    )
+        {"entries": iter([entry])}, caps, destination, REQUEST, Mock(), reports.append,
+     session=run_session)
     assert result == BulkResult(1, 0, 1)
     fetch.assert_not_called()
     download.assert_not_called()
     assert "unavailable" in reports[0]
 
 
-def test_listing_does_not_measure_lazy_collection(monkeypatch, caps):
+def test_listing_does_not_measure_lazy_collection(monkeypatch, caps, run_session):
     class LazyEntries:
         def __iter__(self):
             yield {"id": IDS[0]}
@@ -480,22 +491,22 @@ def test_listing_does_not_measure_lazy_collection(monkeypatch, caps):
             raise AssertionError("A lazy playlist must not be materialized")
 
     listing(monkeypatch, {"_type": "playlist", "entries": LazyEntries()})
-    with playlists.open_playlist(URL, caps) as info:
+    with playlists.open_playlist(URL, caps, session=run_session) as info:
         assert next(info["entries"])["id"] == IDS[0]
         assert next(info["entries"])["id"] == IDS[1]
 
 
-def test_listing_closes_on_cancellation(monkeypatch, caps):
+def test_listing_closes_on_cancellation(monkeypatch, caps, run_session):
     state, _ = listing(monkeypatch, {
         "_type": "playlist", "entries": iter([{"id": IDS[0]}]),
     })
     with pytest.raises(KeyboardInterrupt):
-        with playlists.open_playlist(URL, caps):
+        with playlists.open_playlist(URL, caps, session=run_session):
             raise KeyboardInterrupt()
     assert not state["open"]
 
 
-def test_cancelling_interactive_choice_starts_no_workers(caps, pipeline, tmp_path):
+def test_cancelling_interactive_choice_starts_no_workers(caps, pipeline, destination, run_session):
     _, fetch, _, download = pipeline
 
     def choose(info):
@@ -504,16 +515,16 @@ def test_cancelling_interactive_choice_starts_no_workers(caps, pipeline, tmp_pat
     with pytest.raises(KeyboardInterrupt):
         playlists.download_playlist(
             {"entries": iter([{"id": IDS[0]}])},
-            caps, tmp_path, None, choose, lambda text: None,
-        )
+            caps, destination, None, choose, lambda text: None,
+         session=run_session)
     fetch.assert_called_once()
     download.assert_not_called()
 
 
-def test_unexpected_worker_error_is_not_swallowed(caps, pipeline, tmp_path):
+def test_unexpected_worker_error_is_not_swallowed(caps, pipeline, destination, run_session):
     _, _, select, _ = pipeline
     select.side_effect = TypeError("programming mistake")
     with pytest.raises(TypeError, match="programming mistake"):
         playlists.download_playlist(
-            {"entries": iter([{"id": IDS[0]}])}, caps, tmp_path, REQUEST, Mock(), lambda text: None,
-        )
+            {"entries": iter([{"id": IDS[0]}])}, caps, destination, REQUEST, Mock(), lambda text: None,
+         session=run_session)

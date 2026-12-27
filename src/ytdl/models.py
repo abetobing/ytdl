@@ -10,6 +10,22 @@ class AppError(Exception):
     """An expected failure suitable for presentation without a traceback."""
 
 
+class RunStopped(AppError):
+    """A failure that must stop the whole invocation, not just one video."""
+
+
+class CooldownStopped(RunStopped):
+    """YouTube blocked the invocation after its one recovery cycle."""
+
+
+class StorageError(RunStopped):
+    """Durable coordination or private progress cannot be used safely."""
+
+
+class BotCheckDetected(AppError):
+    """A confirmed bot check for the session recovery boundary."""
+
+
 @dataclass(frozen=True)
 class Capabilities:
     ffmpeg: str

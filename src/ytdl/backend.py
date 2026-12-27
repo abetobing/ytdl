@@ -1,5 +1,7 @@
 """YouTube metadata, local capabilities, and staged media processing."""
 
+from __future__ import annotations
+
 from collections.abc import Callable
 from concurrent.futures import CancelledError
 from pathlib import Path
@@ -11,15 +13,17 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Event
 from time import monotonic
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
-from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
 from .formats import AUDIO_SPECS, VIDEO_MUXERS, playable_formats
 from .models import AppError, Capabilities, Selection
 from .naming import publish_file
+
+if TYPE_CHECKING:
+    from .session import RunSession
 
 _HOSTS = frozenset({
     "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
@@ -101,34 +105,12 @@ def inspect_tools() -> Capabilities:
     )
 
 
-class _Logger:
-    def debug(self, message: str) -> None:
-        pass
-
-    def info(self, message: str) -> None:
-        pass
-
-    def warning(self, message: str) -> None:
-        print(f"Warning: {message}", file=sys.stderr)
-
-    def error(self, message: str) -> None:
-        # yt-dlp raises DownloadError with this message; the CLI prints it once.
-        pass
-
-
-def _ydl_options(capabilities: Capabilities) -> dict[str, Any]:
-    return {
-        "noplaylist": True, "ignoreerrors": False, "quiet": True,
-        "logger": _Logger(), "js_runtimes": {"deno": {"path": capabilities.deno}},
-        "remote_components": [], "socket_timeout": 20,
-        "retries": 2, "fragment_retries": 2, "concurrent_fragment_downloads": 1,
-    }
-
-
-def fetch_metadata(url: str, capabilities: Capabilities) -> dict[str, Any]:
+def fetch_metadata(
+    url: str, capabilities: Capabilities, *, session: RunSession,
+) -> dict[str, Any]:
     try:
-        with YoutubeDL(_ydl_options(capabilities)) as ydl:
-            info = ydl.extract_info(url, download=False)
+        with session.extraction(url, capabilities, phase="metadata") as result:
+            info = result
     except (DownloadError, OSError) as exc:
         raise AppError(f"Cannot retrieve video metadata: {exc}") from exc
     if not info or info.get("_type", "video") != "video":
@@ -232,9 +214,11 @@ def _audio_arguments(source: Path, selection: Selection, capabilities: Capabilit
 
 def download(
     info: dict[str, Any], selection: Selection, destination: Path,
-    capabilities: Capabilities, report: Callable[[str], None], *, cancel: Event | None = None,
+    capabilities: Capabilities, report: Callable[[str], None], *,
+    session: RunSession, cancel: Event | None = None,
 ) -> Path:
     """Download exact source streams, process privately, then publish atomically."""
+    session.checkpoint(cancel)
     _check_cancel(cancel)
     try:
         destination = destination.expanduser().absolute()
@@ -249,6 +233,8 @@ def download(
 
                 def progress(event: dict[str, Any]) -> None:
                     nonlocal last_update
+                    session.checkpoint(cancel)
+                    session.controller.before_request(cancel or session.current_cancel)
                     _check_cancel(cancel)
                     if event["status"] == "finished":
                         completed.append(Path(event["filename"]))
@@ -260,20 +246,22 @@ def download(
                         report(f"Downloading source {index + 1}/{len(selection.sources)}: {amount}")
                         last_update = monotonic()
 
-                options = _ydl_options(capabilities)
-                options.update({
+                options = {
                     "format": str(source["format_id"]),
                     "outtmpl": str(staging / f"source-{index}").replace("%", "%%") + ".%(ext)s",
                     "progress_hooks": [progress], "fixup": "never", "postprocessors": [],
                     "ffmpeg_location": str(Path(capabilities.ffmpeg).parent),
-                })
-                working = {key: value for key, value in info.items() if key not in {
-                    "requested_formats", "requested_downloads", "format", "format_id", "url",
-                    "ext", "protocol", "filepath", "_filename",
-                }}
-                working["formats"] = [source]
-                with YoutubeDL(options) as ydl:
-                    ydl.process_ie_result(working, download=True)
+                }
+
+                def transfer(client):
+                    working = {key: value for key, value in info.items() if key not in {
+                        "requested_formats", "requested_downloads", "format", "format_id", "url",
+                        "ext", "protocol", "filepath", "_filename",
+                    }}
+                    working["formats"] = [source]
+                    return client.process_ie_result(working, download=True)
+
+                session.run_network(capabilities, transfer, phase="media", options=options)
                 if not completed or not completed[-1].is_file():
                     raise AppError("The source download did not produce a completed file.")
                 paths.append(completed[-1])
@@ -297,6 +285,7 @@ def download(
                 command += ["-f", AUDIO_SPECS[selection.extension][1]]
             command += ["-threads", "1", str(output)]
             report("Processing...")
+            session.checkpoint(cancel)
             _check_cancel(cancel)
             while not _PROCESSING.acquire(timeout=0.1):
                 _check_cancel(cancel)
@@ -310,6 +299,7 @@ def download(
                 _PROCESSING.release()
             if not output.is_file() or output.stat().st_size == 0:
                 raise AppError("Processing did not produce a completed media file.")
+            session.checkpoint(cancel)
             _check_cancel(cancel)
             return publish_file(output, destination, info, selection)
     except (DownloadError, OSError, subprocess.SubprocessError) as exc:

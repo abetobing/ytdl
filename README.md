@@ -94,11 +94,91 @@ Unavailable/private/deleted items and individual download errors are reported wh
 
 Download only material you are authorized to save. The application does not bypass authentication, DRM, paywalls, or other access restrictions. YouTube can change or limit extraction; errors are reported rather than treated as successful downloads. Upgrade the extractor when needed with `.venv/bin/python -m pip install --upgrade 'yt-dlp[default]'`.
 
+## Cooldown, shared logs, and resume
+
+The application pauses new YouTube requests for **at least five minutes** after HTTP 429, three HTTP 403 responses within 60 seconds, or a confirmed CAPTCHA/bot check. A longer `Retry-After` value takes precedence. All workers and local users sharing the log database honor the same deadline. One recovery attempt is allowed per invocation; another block stops the run. Ctrl-C cancels the wait. This reduces traffic but cannot guarantee that YouTube will permit requests.
+
+yt-dlp's default User-Agent and TLS behavior are preserved. The application does not rotate identities, cookies, proxies, or IP addresses, or solve CAPTCHA challenges. Media requiring an external network downloader is rejected rather than bypassing the coordinated request guard; local FFmpeg conversion is unaffected.
+
+### One-time shared-log setup
+
+Downloads require an administrator-provisioned SQLite file in the platform's shared log directory:
+
+| Platform | Shared log file |
+| --- | --- |
+| macOS | `/Library/Logs/ytdl/ytdl.sqlite3` |
+| Linux | `/var/log/ytdl/ytdl.sqlite3` |
+| Windows | `%ProgramData%\ytdl\Logs\ytdl.sqlite3` |
+
+The downloader never elevates privileges or silently falls back to a user-only log. Use a trusted `ytdl-users` group for participating local users. Do not make the log world-writable or run downloads as root. Existing databases must be preserved, not recreated or truncated.
+
+On macOS, an administrator can provision the group, directory, and empty database:
+
+```sh
+# Create this group only if it does not already exist.
+sudo dseditgroup -o create ytdl-users
+sudo dseditgroup -o edit -a "$USER" -t user ytdl-users
+sudo install -d -o root -g ytdl-users -m 2770 /Library/Logs/ytdl
+sudo sh -c 'test ! -L /Library/Logs/ytdl/ytdl.sqlite3 && touch /Library/Logs/ytdl/ytdl.sqlite3 && chown root:ytdl-users /Library/Logs/ytdl/ytdl.sqlite3 && chmod 0660 /Library/Logs/ytdl/ytdl.sqlite3'
+```
+
+On Linux:
+
+```sh
+getent group ytdl-users >/dev/null || sudo groupadd --system ytdl-users
+sudo usermod -aG ytdl-users "$USER"
+sudo install -d -o root -g ytdl-users -m 2770 /var/log/ytdl
+sudo sh -c 'test ! -L /var/log/ytdl/ytdl.sqlite3 && touch /var/log/ytdl/ytdl.sqlite3 && chown root:ytdl-users /var/log/ytdl/ytdl.sqlite3 && chmod 0660 /var/log/ytdl/ytdl.sqlite3'
+```
+
+Add each participating user to the group and log out/in after changing membership. Do not use an existing symlink/reparse-point directory or database.
+
+On Windows, run this setup in an administrator PowerShell, substituting the intended local users as needed:
+
+```powershell
+if (-not (Get-LocalGroup -Name 'ytdl-users' -ErrorAction SilentlyContinue)) {
+    New-LocalGroup -Name 'ytdl-users'
+}
+Add-LocalGroupMember -Group 'ytdl-users' -Member "$env:USERDOMAIN\$env:USERNAME"
+$logDir = Join-Path $env:ProgramData 'ytdl\Logs'
+New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+if ((Get-Item $logDir).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw 'The log directory must not be a reparse point.'
+}
+icacls $logDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 'ytdl-users:(OI)(CI)M'
+$db = Join-Path $logDir 'ytdl.sqlite3'
+if (-not (Test-Path $db)) {
+    New-Item -ItemType File -Path $db | Out-Null
+}
+```
+
+Normal application runs initialize the schema in the provisioned empty file. Shared logs contain failure categories, times, IDs, and user labels—not signed media URLs, credentials, response bodies, or local output paths. Private resume state stays in the current user's platform state directory.
+
+### Resume an unfinished download
+
+```sh
+ytdl '<youtube-url>' --audio --resume
+ytdl '<playlist-url>' --resume
+```
+
+`--resume` uses the latest matching unfinished job and its original output directory. Omit format/quality flags to reuse saved choices, or supply matching options. Existing completed files are skipped only if their recorded size and modification time still match; missing or modified files are downloaded again without overwriting existing files. A changed playlist position/video identity is not incorrectly skipped. Concurrent resumes of the same job are rejected. Normal invocations without `--resume` remain new downloads.
+
+Completed files survive cancellation and errors. A crash between publishing a file and recording completion can leave an unrecorded file; resume preserves it and may create a numeric-suffix copy rather than guessing that it is complete.
+
+### Inspect failures for a local calendar day
+
+```sh
+ytdl --failures
+ytdl --failures 2026-01-15
+```
+
+The first command reports today. The second reports the supplied local date, including midnight through the end of the day; daylight-saving transitions are handled. Reports require no URL, FFmpeg, Deno, or network access. Request failures and failed items have separate counts. Cooldown deadlines persist across midnight independently of the date being inspected.
+
 ## Test
 
 ```sh
 .venv/bin/python -m pip install -e '.[test]'
-.venv/bin/python -m pytest -q tests/test_formats.py tests/test_naming.py tests/test_backend.py tests/test_playlists.py tests/test_cli.py tests/test_media_integration.py
+.venv/bin/python -m pytest -q tests/test_storage.py tests/test_cooldown.py tests/test_transport.py tests/test_resume.py tests/test_formats.py tests/test_naming.py tests/test_backend.py tests/test_playlists.py tests/test_cli.py tests/test_media_integration.py
 ```
 
 Tests use synthetic metadata and short generated silent media served over loopback HTTP. Terminal integration exercises the installed command in a PTY, yt-dlp downloads, and FFmpeg/ffprobe without requiring YouTube access. The media tests require FFmpeg, ffprobe, Deno, and a POSIX PTY.
