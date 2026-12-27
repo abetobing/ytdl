@@ -187,7 +187,7 @@ def test_installed_cli_downloads_and_processes_real_media(isolated_cli, kind, ex
 
 @pytest.mark.parametrize("arguments,extension", [
     (["--format=mp3", "--bitrate=192"], "mp3"),
-    (["--format=mp4", "--resolution=1080p"], "mp4"),
+    (["--format=mp4", "--resolution=1080"], "mp4"),
 ])
 def test_explicit_flags_download_real_media_without_prompts(isolated_cli, arguments, extension):
     environment, destination = isolated_cli

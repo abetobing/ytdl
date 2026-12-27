@@ -26,10 +26,9 @@ def prompt_choice(label: str, choices: Sequence[str]) -> str:
 
 
 def _resolution(value: str) -> int:
-    match = re.fullmatch(r"([1-9][0-9]*)p", value, flags=re.IGNORECASE)
-    if match is None:
-        raise argparse.ArgumentTypeError("use a positive height followed by p, e.g. 1080p")
-    return int(match[1])
+    if re.fullmatch(r"[1-9][0-9]*", value) is None:
+        raise argparse.ArgumentTypeError("use a positive height in digits only, e.g. 1080 (no p suffix)")
+    return int(value)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -45,7 +44,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     quality_args = parser.add_mutually_exclusive_group()
     quality_args.add_argument("--bitrate", type=int, metavar="KBPS", help="audio encoding bitrate, e.g. 192")
-    quality_args.add_argument("--resolution", type=_resolution, metavar="HEIGHTp", help="exact video resolution, e.g. 1080p")
+    quality_args.add_argument("--resolution", type=_resolution, metavar="HEIGHT", help="exact video height in pixels, e.g. 1080 (no p suffix)")
     try:
         args = parser.parse_args(argv)
         if args.format is None:
@@ -63,7 +62,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.bitrate is not None:
                 parser.error("--bitrate is only valid for audio formats")
             if args.resolution is None:
-                parser.error(f"--format={args.format} requires --resolution, e.g. 1080p")
+                parser.error(f"--format={args.format} requires --resolution, e.g. 1080")
     except SystemExit as exc:
         return int(exc.code)
     try:

@@ -97,9 +97,9 @@ def test_no_compatible_formats_fails(capsys):
     (["--format=mp3", "--bitrate=192"], "audio", "mp3", 192),
     (["--format", "mp3", "--bitrate", "192"], "audio", "mp3", 192),
     (["--format=MP3", "--bitrate=192"], "audio", "mp3", 192),
-    (["--format=mp4", "--resolution=1080p"], "video", "mp4", 1080),
-    (["--format", "mp4", "--resolution", "1080p"], "video", "mp4", 1080),
-    (["--format=mkv", "--resolution=1080P"], "video", "mkv", 1080),
+    (["--format=mp4", "--resolution=1080"], "video", "mp4", 1080),
+    (["--format", "mp4", "--resolution", "1080"], "video", "mp4", 1080),
+    (["--format=mkv", "--resolution=1080"], "video", "mkv", 1080),
     (["--format=m4a", "--bitrate=192"], "audio", "m4a", 192),
     (["--format=opus", "--bitrate=128"], "audio", "opus", 128),
     (["--format=wav"], "audio", "wav", None),
@@ -122,10 +122,10 @@ def test_explicit_arguments_download_exact_quality_without_input(arguments, kind
 
 @pytest.mark.parametrize("arguments,message", [
     (["--bitrate=192"], "require --format"),
-    (["--resolution=1080p"], "require --format"),
+    (["--resolution=1080"], "require --format"),
     (["--format=mp3"], "requires --bitrate"),
     (["--format=mp4"], "requires --resolution"),
-    (["--format=mp3", "--resolution=1080p"], "only valid for video"),
+    (["--format=mp3", "--resolution=1080"], "only valid for video"),
     (["--format=mp4", "--bitrate=192"], "only valid for audio"),
     (["--format=wav", "--bitrate=192"], "does not accept --bitrate"),
     (["--format=flac", "--bitrate=192"], "does not accept --bitrate"),
@@ -135,12 +135,13 @@ def test_explicit_arguments_download_exact_quality_without_input(arguments, kind
     (["--format=mp3", "--bitrate=-1"], "requires --bitrate"),
     (["--format=mp3", "--bitrate=192k"], "invalid int value"),
     (["--format=mp3", "--bitrate=192.5"], "invalid int value"),
-    (["--format=mp4", "--resolution=0p"], "positive height"),
-    (["--format=mp4", "--resolution=-1080p"], "positive height"),
-    (["--format=mp4", "--resolution=1080"], "positive height"),
-    (["--format=mp4", "--resolution=1080.5p"], "positive height"),
+    (["--format=mp4", "--resolution=0"], "positive height"),
+    (["--format=mp4", "--resolution=-1080"], "positive height"),
+    (["--format=mp4", "--resolution=1080p"], "positive height"),
+    (["--format=mp4", "--resolution=1080P"], "positive height"),
+    (["--format=mp4", "--resolution=1080.5"], "positive height"),
     (["--format=mp4", "--resolution=1080i"], "positive height"),
-    (["--format=mp3", "--bitrate=192", "--resolution=1080p"], "not allowed with argument"),
+    (["--format=mp3", "--bitrate=192", "--resolution=1080"], "not allowed with argument"),
 ])
 def test_invalid_flags_fail_before_network_or_prompts(arguments, message, capsys):
     with patch.object(cli, "inspect_tools") as inspect, patch("builtins.input", side_effect=AssertionError("Unexpected prompt")) as input_mock, patch.object(cli, "download") as download:
@@ -154,11 +155,11 @@ def test_invalid_flags_fail_before_network_or_prompts(arguments, message, capsys
 
 
 @pytest.mark.parametrize("arguments,caps,message", [
-    (["--format=mp4", "--resolution=1080p"], CAPS, "selected quality is not available"),
+    (["--format=mp4", "--resolution=1080"], CAPS, "selected quality is not available"),
     (["--format=mp3", "--bitrate=192"],
      Capabilities("ffmpeg", "ffprobe", "deno", CAPS.encoders - {"libmp3lame"}, CAPS.decoders, CAPS.muxers),
      "mp3 format is not available"),
-    (["--format=webm", "--resolution=360p"], CAPS, "webm format is not available"),
+    (["--format=webm", "--resolution=360"], CAPS, "webm format is not available"),
 ])
 def test_unavailable_explicit_requests_never_fallback_or_prompt(arguments, caps, message, capsys):
     with patch.object(cli, "inspect_tools", return_value=caps), patch.object(cli, "fetch_metadata", return_value=INFO), patch.object(cli, "download") as download, patch("builtins.input", side_effect=AssertionError("Unexpected prompt")) as input_mock:
