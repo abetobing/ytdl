@@ -1,0 +1,61 @@
+# ytdl
+
+Interactive Python YouTube downloader. Choose video or audio, an available output format, and resolution or audio bitrate. Completed files are saved to `~/Downloads`.
+
+## Install
+
+Requires Python 3.11+, FFmpeg/ffprobe, and Deno. Python 3.14 is the tested version. For a new installation on macOS:
+
+```sh
+brew install python@3.14 ffmpeg deno
+python3.14 -m venv .venv
+.venv/bin/python -m pip install -e .
+source .venv/bin/activate
+```
+
+If `.venv` already exists, reuse it instead of creating it again:
+
+```sh
+source .venv/bin/activate
+python -m pip install -e .
+```
+
+Do not run a different Python version's `venv` command over an existing environment. An unversioned `python3` can change after a system upgrade. If an attempted recreation mixed Python versions, restore the environment using its original interpreter—for an environment originally created with Python 3.14:
+
+```sh
+python3.14 -m venv .venv
+.venv/bin/python -m pip --version
+```
+
+This preserves the environment's installed packages; do not use `--clear`.
+
+Other platforms: install Python 3.14, [FFmpeg and ffprobe](https://ffmpeg.org/download.html), and [Deno](https://docs.deno.com/runtime/getting_started/installation/), ensuring they are on `PATH`, then install the Python package as above using the platform's Python 3.14 command.
+
+## Download
+
+```sh
+ytdl 'https://www.youtube.com/watch?v=<video-id>'
+```
+
+Select a numbered option or type its label. Downloading starts after the last selection; Ctrl-C cancels. Playlist-only URLs and ongoing/upcoming live streams are unsupported. Watch URLs with a playlist parameter download only the specified video.
+
+- Video: MP4, WebM, or MKV when source codecs and installed tools are compatible. Only actual source resolutions are offered; video is not re-encoded or upscaled. Available source audio is retained.
+- Audio: MP3, WAV, M4A, FLAC, or Opus when installed encoders support them. Lossy formats prompt for an encoding bitrate target; WAV and FLAC do not. Higher bitrates and lossless conversion cannot recover quality missing from the source.
+
+Files use these names:
+
+- Audio: `<artist> - <track title> - <video id>.<ext>`
+- Video: `<channel> - <video title> - <video id>.<ext>`
+
+Missing audio metadata falls back to channel/uploader and video title. Unsafe filename characters are replaced; existing files are preserved with numeric collision suffixes. Intermediate files are private and removed after completion or cancellation.
+
+Download only material you are authorized to save. The application does not bypass authentication, DRM, paywalls, or other access restrictions. YouTube can change or limit extraction; errors are reported rather than treated as successful downloads. Upgrade the extractor when needed with `.venv/bin/python -m pip install --upgrade 'yt-dlp[default]'`.
+
+## Test
+
+```sh
+.venv/bin/python -m pip install -e '.[test]'
+.venv/bin/python -m pytest -q tests/test_formats.py tests/test_naming.py tests/test_backend.py tests/test_cli.py tests/test_media_integration.py
+```
+
+Tests use synthetic metadata and short generated silent media served over loopback HTTP. Terminal integration exercises the installed command in a PTY, yt-dlp downloads, and FFmpeg/ffprobe without requiring YouTube access. The media tests require FFmpeg, ffprobe, Deno, and a POSIX PTY.
