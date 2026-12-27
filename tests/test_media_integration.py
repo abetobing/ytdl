@@ -280,7 +280,7 @@ def playlist_cli(isolated_cli):
         "videos": videos,
     }
     metadata.write_text(json.dumps(payload), encoding="utf-8")
-    return environment, destination, payload
+    return environment, destination / payload["playlist"]["title"], payload
 
 
 def write_playlist_payload(environment, payload):
@@ -340,6 +340,8 @@ def test_playlist_flags_download_each_real_item(playlist_cli, arguments, extensi
     assert "Media type" not in output and "Output format" not in output
     assert_playlist_summary(output, total=2, succeeded=2, failed=0)
     assert_playlist_files(destination, output, extension, heights=heights, bitrate=bitrate)
+    assert f"Download complete, media stored at {destination}\n" in output.replace("\r\n", "\n")
+    assert set(destination.parent.iterdir()) == {destination}
 
 
 @pytest.mark.parametrize("kind,extension,quality,heights,bitrate", [
@@ -358,6 +360,7 @@ def test_interactive_playlist_prompts_once_and_applies_choice_to_all_items(
     assert output.index("Media type") < output.index("Output format") < output.index("Processing...")
     assert_playlist_summary(output, total=2, succeeded=2, failed=0)
     assert_playlist_files(destination, output, extension, heights=heights, bitrate=bitrate)
+    assert f"Download complete, media stored at {destination}" in output
 
 
 def test_private_playlist_stops_before_prompts_or_downloads(playlist_cli):
@@ -369,7 +372,8 @@ def test_private_playlist_stops_before_prompts_or_downloads(playlist_cli):
     output = drive_cli(environment, [], url=PLAYLIST_URL, expected_status=1)
     assert f"Error: {error}" in output
     assert "Saved:" not in output and "Processing..." not in output and "Choose: " not in output
-    assert not destination.exists() or not any(destination.iterdir())
+    assert "Download complete, media stored at" not in output
+    assert not destination.exists()
 
 
 def test_playlist_partial_failure_keeps_successful_real_downloads(playlist_cli):
@@ -385,3 +389,5 @@ def test_playlist_partial_failure_keeps_successful_real_downloads(playlist_cli):
     assert "Choose: " not in output
     assert_playlist_summary(output, total=3, succeeded=2, failed=1)
     assert_playlist_files(destination, output, "mp3", bitrate=192)
+    assert f"Partial download, media stored at {destination}" in output
+    assert "Download complete, media stored at" not in output

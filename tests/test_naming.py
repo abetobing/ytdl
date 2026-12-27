@@ -8,7 +8,7 @@ import unicodedata
 import pytest
 
 from ytdl.models import AppError, Selection
-from ytdl.naming import build_filename, publish_file
+from ytdl.naming import build_filename, create_playlist_directory, publish_file
 
 
 VIDEO_ID = "Abc_12-xyZ9"
@@ -234,3 +234,70 @@ def test_missing_destination_does_not_create_it_or_use_a_fallback(tmp_path):
     assert not destination.exists()
     assert staged.read_bytes() == b"new"
     assert set(tmp_path.iterdir()) == {staged}
+
+
+@pytest.mark.parametrize("info,expected", [
+    ({"title": "My Playlist", "id": "PL_test"}, "My Playlist"),
+    ({"title": " Cafe\u0301 日本 % "}, "Café 日本 %"),
+    ({"title": "../escape\\name:bad\n"}, "_escape_name_bad_"),
+    ({"title": "...", "id": "PL_test"}, "PL_test"),
+    ({"title": " ", "id": "PL_test"}, "PL_test"),
+    ({}, "YouTube playlist"),
+])
+def test_playlist_directory_uses_safe_metadata_name(tmp_path, info, expected):
+    root = tmp_path / "Downloads"
+    directory = create_playlist_directory(root, info)
+    assert directory == root / expected
+    assert directory.is_dir()
+    assert directory.parent == root
+
+
+def test_playlist_directory_preserves_utf8_and_reserves_collision_suffix(tmp_path):
+    info = {"title": "界🎥" * 100}
+    first = create_playlist_directory(tmp_path, info)
+    second = create_playlist_directory(tmp_path, info)
+    assert first != second
+    assert second.name.endswith(" (1)")
+    for directory in (first, second):
+        assert len(directory.name.encode("utf-8")) <= 240
+        assert "�" not in directory.name
+        assert directory.is_dir()
+
+
+@pytest.mark.parametrize("existing_kind", ["directory", "file", "symlink"])
+def test_playlist_directory_never_reuses_existing_entries(tmp_path, existing_kind):
+    root = tmp_path / "Downloads"
+    root.mkdir()
+    existing = root / "Playlist"
+    target = tmp_path / "outside"
+    target.mkdir()
+    if existing_kind == "directory":
+        existing.mkdir()
+    elif existing_kind == "file":
+        existing.write_text("keep")
+    else:
+        existing.symlink_to(target, target_is_directory=True)
+    directory = create_playlist_directory(root, {"title": "Playlist"})
+    assert directory == root / "Playlist (1)"
+    assert directory.is_dir()
+    assert not list(target.iterdir())
+    if existing_kind == "file":
+        assert existing.read_text() == "keep"
+    elif existing_kind == "symlink":
+        assert existing.is_symlink()
+
+
+def test_competing_playlist_directory_creation_is_atomic(tmp_path):
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(create_playlist_directory, tmp_path, {"title": "Playlist"}) for _ in range(2)]
+        directories = [future.result(timeout=2) for future in futures]
+    assert set(directories) == {tmp_path / "Playlist", tmp_path / "Playlist (1)"}
+    assert all(directory.is_dir() for directory in directories)
+
+
+def test_playlist_directory_failure_is_actionable(tmp_path):
+    root = tmp_path / "not-a-directory"
+    root.write_text("keep")
+    with pytest.raises(AppError, match="Cannot create playlist destination"):
+        create_playlist_directory(root, {"title": "Playlist"})
+    assert root.read_text() == "keep"

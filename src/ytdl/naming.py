@@ -75,6 +75,28 @@ def build_filename(
     return filename
 
 
+def create_playlist_directory(destination: Path, info: Mapping[str, Any]) -> Path:
+    """Create a fresh, safe folder without following existing entries or symlinks."""
+    name = _metadata(info, ("title", "id"), "YouTube playlist").encode("utf-8")
+    try:
+        destination.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise AppError(f"Cannot create playlist destination {destination}: {error}") from error
+    counter = 0
+    while True:
+        suffix = f" ({counter})" if counter else ""
+        stem = name[:_MAX_FILENAME_BYTES - len(suffix.encode("utf-8"))].decode("utf-8", errors="ignore").rstrip(" .")
+        candidate = destination / f"{stem}{suffix}"
+        try:
+            candidate.mkdir()
+        except FileExistsError:
+            counter += 1
+        except OSError as error:
+            raise AppError(f"Cannot create playlist directory {candidate}: {error}") from error
+        else:
+            return candidate
+
+
 def publish_file(
     staged: Path, destination: Path, info: Mapping[str, Any], selection: Selection
 ) -> Path:

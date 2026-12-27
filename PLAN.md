@@ -21,6 +21,8 @@ The command accepts one YouTube video or playlist URL. Validate the URL and retr
 - Process the playlist lazily with at most two active download workers, reduced to one on a single-CPU machine. Use one fragment download per worker and serialize single-threaded FFmpeg conversion to minimize CPU and memory usage.
 - Continue after individual inaccessible/deleted videos or download failures, report each failure, and show a final success/failure summary. Return a nonzero exit status if any item or playlist page fails.
 - On cancellation, stop pending work, clean up active temporary files, and preserve completed downloads.
+- Create a fresh `~/Downloads/<playlist-name>/` directory after validating access. Sanitize the name, fall back to the playlist ID when needed, and append a numeric suffix if the directory already exists.
+- After every entry downloads successfully, print `Download complete, media stored at <directory-name>` with the full destination path. Keep partial-failure summaries distinct from full completion.
 
 ## Interactive Workflow
 

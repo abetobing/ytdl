@@ -10,7 +10,7 @@ from typing import Any, cast
 from .backend import download, fetch_metadata, inspect_tools, is_playlist_url, normalize_url
 from .formats import AUDIO_SPECS, VIDEO_MUXERS, available_options, select_request
 from .models import AppError, Capabilities, DownloadRequest, MediaKind
-from .naming import build_filename
+from .naming import build_filename, create_playlist_directory
 from .playlists import download_playlist, open_playlist
 
 
@@ -136,6 +136,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if is_playlist_url(url):
             print("Checking playlist access...", flush=True)
             with open_playlist(url, capabilities) as playlist:
+                destination = create_playlist_directory(destination, playlist)
                 print(f"Playlist: {playlist.get('title') or playlist.get('id', 'YouTube playlist')}")
                 print("Choices apply to every item. Using at most two download workers and one single-threaded FFmpeg conversion.")
                 if request is not None and request.kind == "audio":
@@ -145,6 +146,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     lambda info: _choose_request(info, capabilities), print,
                 )
             print(f"Playlist complete: {result.succeeded} downloaded, {result.failed} failed ({result.total} total).")
+            if not result.failed:
+                print(f"Download complete, media stored at {destination}")
+            elif result.succeeded:
+                print(f"Partial download, media stored at {destination}")
             return 1 if result.failed else 0
 
         print("Retrieving video information...", flush=True)

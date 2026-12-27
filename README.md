@@ -86,6 +86,8 @@ Youtube playlist is private access, make sure playlist is public
 
 The same format, bitrate, and resolution options work for playlists. Without options, choose once using the first accessible video's available formats; those choices apply to all entries. An explicit resolution remains exact; `--video` chooses 1080 or the highest compatible lower resolution separately for each item.
 
+Each playlist download creates a new `~/Downloads/<playlist-name>/` directory. Unsafe name characters are replaced; missing names fall back to the playlist ID. If the directory already exists, a numeric suffix such as ` (1)` is added without reusing or overwriting it. On full success, the final message is `Download complete, media stored at <directory-name>`, showing the full directory path. Partial downloads report their location separately without claiming full completion.
+
 Entries are processed lazily with at most two download workers (one on a single-CPU machine), one fragment download per worker, and one single-threaded FFmpeg conversion at a time. Video streams are copied rather than re-encoded. The playlist is not loaded into memory in full.
 
 Unavailable/private/deleted items and individual download errors are reported while remaining entries continue. The final summary reports downloads and failures; any failure returns a nonzero exit status. Completed files are preserved, and cancellation cleans up active jobs' temporary files.
