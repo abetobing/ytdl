@@ -1,6 +1,7 @@
 """YouTube metadata, local capabilities, and staged media processing."""
 
 from collections.abc import Callable
+from concurrent.futures import CancelledError
 from pathlib import Path
 import json
 import re
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import BoundedSemaphore, Event
 from time import monotonic
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -24,10 +26,12 @@ _HOSTS = frozenset({
     "youtu.be", "www.youtu.be",
 })
 _ID = re.compile(r"[A-Za-z0-9_-]{11}\Z")
+_PLAYLIST_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+_PROCESSING = BoundedSemaphore(1)
 
 
 def normalize_url(value: str) -> str:
-    """Accept one explicit YouTube video, never searches or playlists."""
+    """Accept an explicit video or playlist, never searches or channels."""
     try:
         url = urlsplit(value.strip())
         if (url.scheme not in {"http", "https"} or url.hostname not in _HOSTS
@@ -35,6 +39,12 @@ def normalize_url(value: str) -> str:
                 or url.port not in {None, 80 if url.scheme == "http" else 443}):
             raise ValueError("unsupported URL")
         path = url.path.rstrip("/")
+        if path == "/playlist" and url.hostname not in {"youtu.be", "www.youtu.be"}:
+            values = parse_qs(url.query).get("list", [])
+            playlist_id = values[0] if len(values) == 1 else ""
+            if not _PLAYLIST_ID.fullmatch(playlist_id):
+                raise ValueError("missing playlist ID")
+            return f"https://www.youtube.com/playlist?list={playlist_id}"
         if url.hostname in {"youtu.be", "www.youtu.be"}:
             video_id = path.removeprefix("/")
         elif path == "/watch":
@@ -46,8 +56,12 @@ def normalize_url(value: str) -> str:
         if not _ID.fullmatch(video_id):
             raise ValueError("missing video ID")
     except ValueError as exc:
-        raise AppError("Provide a YouTube video URL with an 11-character video ID; playlists and channels are not supported.") from exc
+        raise AppError("Provide a YouTube video URL with an 11-character video ID or a playlist URL with a list ID; channels are not supported.") from exc
     return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def is_playlist_url(url: str) -> bool:
+    return urlsplit(url).path == "/playlist"
 
 
 def _capability_names(executable: str, kind: str) -> frozenset[str]:
@@ -107,7 +121,7 @@ def _ydl_options(capabilities: Capabilities) -> dict[str, Any]:
         "noplaylist": True, "ignoreerrors": False, "quiet": True,
         "logger": _Logger(), "js_runtimes": {"deno": {"path": capabilities.deno}},
         "remote_components": [], "socket_timeout": 20,
-        "retries": 2, "fragment_retries": 2,
+        "retries": 2, "fragment_retries": 2, "concurrent_fragment_downloads": 1,
     }
 
 
@@ -132,16 +146,36 @@ def fetch_metadata(url: str, capabilities: Capabilities) -> dict[str, Any]:
     return info
 
 
-def _run_processor(command: list[str], report: Callable[[str], None]) -> None:
+def _check_cancel(cancel: Event | None) -> None:
+    if cancel is not None and cancel.is_set():
+        raise CancelledError()
+
+
+def _run_processor(
+    command: list[str], report: Callable[[str], None], *, cancel: Event | None = None,
+) -> None:
     """Wait for FFmpeg, ensuring cancellation never leaves a child running."""
+    _check_cancel(cancel)
     process = subprocess.Popen(
         command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE, text=True,
     )
     try:
-        _, errors = process.communicate()
+        if cancel is None:
+            _, errors = process.communicate()
+        else:
+            while True:
+                _check_cancel(cancel)
+                try:
+                    _, errors = process.communicate(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
     except BaseException:
-        process.terminate()
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            pass
         try:
             process.communicate(timeout=3)
         except subprocess.TimeoutExpired:
@@ -198,9 +232,10 @@ def _audio_arguments(source: Path, selection: Selection, capabilities: Capabilit
 
 def download(
     info: dict[str, Any], selection: Selection, destination: Path,
-    capabilities: Capabilities, report: Callable[[str], None],
+    capabilities: Capabilities, report: Callable[[str], None], *, cancel: Event | None = None,
 ) -> Path:
     """Download exact source streams, process privately, then publish atomically."""
+    _check_cancel(cancel)
     try:
         destination = destination.expanduser().absolute()
         destination.mkdir(parents=True, exist_ok=True)
@@ -208,11 +243,13 @@ def download(
             staging = Path(temporary)
             paths = []
             for index, source in enumerate(selection.sources):
+                _check_cancel(cancel)
                 completed: list[Path] = []
                 last_update = 0.0
 
                 def progress(event: dict[str, Any]) -> None:
                     nonlocal last_update
+                    _check_cancel(cancel)
                     if event["status"] == "finished":
                         completed.append(Path(event["filename"]))
                         report(f"Downloaded source {index + 1}/{len(selection.sources)}.")
@@ -242,9 +279,9 @@ def download(
                 paths.append(completed[-1])
 
             output = staging / f"completed.{selection.extension}"
-            command = [capabilities.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-n"]
+            command = [capabilities.ffmpeg, "-hide_banner", "-loglevel", "error", "-filter_threads", "1", "-nostdin", "-n"]
             for path in paths:
-                command += ["-i", str(path)]
+                command += ["-threads", "1", "-i", str(path)]
             if selection.kind == "video":
                 command += ["-map", "0:v:0"]
                 audio_index = next(
@@ -258,11 +295,22 @@ def download(
                 command += ["-map", "0:a:0", "-vn"]
                 command += _audio_arguments(paths[0], selection, capabilities)
                 command += ["-f", AUDIO_SPECS[selection.extension][1]]
-            command += [str(output)]
+            command += ["-threads", "1", str(output)]
             report("Processing...")
-            _run_processor(command, report)
+            _check_cancel(cancel)
+            while not _PROCESSING.acquire(timeout=0.1):
+                _check_cancel(cancel)
+            try:
+                _check_cancel(cancel)
+                if cancel is None:
+                    _run_processor(command, report)
+                else:
+                    _run_processor(command, report, cancel=cancel)
+            finally:
+                _PROCESSING.release()
             if not output.is_file() or output.stat().st_size == 0:
                 raise AppError("Processing did not produce a completed media file.")
+            _check_cancel(cancel)
             return publish_file(output, destination, info, selection)
     except (DownloadError, OSError, subprocess.SubprocessError) as exc:
         raise AppError(f"Cannot download or process media in {destination}: {exc}") from exc

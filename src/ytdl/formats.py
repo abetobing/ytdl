@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from .models import AppError, Capabilities, MediaKind, OutputFormat, Selection
+from .models import AppError, Capabilities, DownloadRequest, MediaKind, OutputFormat, Selection
 
 AUDIO_SPECS: dict[str, tuple[str, str, tuple[int, ...]]] = {
     "mp3": ("libmp3lame", "mp3", (128, 192, 256, 320)),
@@ -147,3 +147,19 @@ def select_download(
         kind, extension, quality if kind == "video" else None,
         quality if kind == "audio" else None, qualities[quality],
     )
+
+
+def select_request(
+    info: dict[str, Any], capabilities: Capabilities, request: DownloadRequest,
+) -> Selection:
+    """Resolve reusable preferences against this video's compatible streams."""
+    quality = request.quality
+    if request.allow_lower:
+        options = available_options(info, capabilities, request.kind)
+        option = next((item for item in options if item.extension == request.extension), None)
+        if option is None:
+            raise AppError(f"The {request.extension} format is not available for {request.kind}.")
+        quality = next((height for height in option.qualities if height <= request.quality), None)
+        if quality is None:
+            raise AppError(f"No {request.extension} video resolution at or below {request.quality} is available.")
+    return select_download(info, capabilities, request.kind, request.extension, quality)

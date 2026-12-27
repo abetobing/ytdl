@@ -1,6 +1,6 @@
 # ytdl
 
-Interactive Python YouTube downloader. Choose video or audio, an available output format, and resolution or audio bitrate. Completed files are saved to `~/Downloads`.
+Python YouTube downloader for individual videos and accessible playlists. Choose video or audio, an available output format, and resolution or audio bitrate. Completed files are saved to `~/Downloads`.
 
 ## Install
 
@@ -37,7 +37,7 @@ Other platforms: install Python 3.14, [FFmpeg and ffprobe](https://ffmpeg.org/do
 ytdl 'https://www.youtube.com/watch?v=<video-id>'
 ```
 
-Select a numbered option or type its label. Downloading starts after the last selection; Ctrl-C cancels. Playlist-only URLs and ongoing/upcoming live streams are unsupported. Watch URLs with a playlist parameter download only the specified video.
+Select a numbered option or type its label. Downloading starts after the last selection; Ctrl-C cancels. Ongoing/upcoming live streams are unsupported. Watch URLs with a playlist parameter download only the specified video; use a `/playlist?list=...` URL for bulk downloading.
 
 To download without any prompts, specify the format and its quality:
 
@@ -71,13 +71,32 @@ Files use these names:
 
 Missing audio metadata falls back to channel/uploader and video title. Unsafe filename characters are replaced; existing files are preserved with numeric collision suffixes. Intermediate files are private and removed after completion or cancellation.
 
+### Playlists
+
+```sh
+ytdl 'https://www.youtube.com/playlist?list=<playlist-id>' --audio
+ytdl 'https://www.youtube.com/playlist?list=<playlist-id>' --video
+```
+
+Playlist access is checked before any item is downloaded. Public playlists and unlisted playlists accessible by URL are supported. Private or authentication-restricted playlists fail with:
+
+```text
+Youtube playlist is private access, make sure playlist is public
+```
+
+The same format, bitrate, and resolution options work for playlists. Without options, choose once using the first accessible video's available formats; those choices apply to all entries. An explicit resolution remains exact; `--video` chooses 1080 or the highest compatible lower resolution separately for each item.
+
+Entries are processed lazily with at most two download workers (one on a single-CPU machine), one fragment download per worker, and one single-threaded FFmpeg conversion at a time. Video streams are copied rather than re-encoded. The playlist is not loaded into memory in full.
+
+Unavailable/private/deleted items and individual download errors are reported while remaining entries continue. The final summary reports downloads and failures; any failure returns a nonzero exit status. Completed files are preserved, and cancellation cleans up active jobs' temporary files.
+
 Download only material you are authorized to save. The application does not bypass authentication, DRM, paywalls, or other access restrictions. YouTube can change or limit extraction; errors are reported rather than treated as successful downloads. Upgrade the extractor when needed with `.venv/bin/python -m pip install --upgrade 'yt-dlp[default]'`.
 
 ## Test
 
 ```sh
 .venv/bin/python -m pip install -e '.[test]'
-.venv/bin/python -m pytest -q tests/test_formats.py tests/test_naming.py tests/test_backend.py tests/test_cli.py tests/test_media_integration.py
+.venv/bin/python -m pytest -q tests/test_formats.py tests/test_naming.py tests/test_backend.py tests/test_playlists.py tests/test_cli.py tests/test_media_integration.py
 ```
 
 Tests use synthetic metadata and short generated silent media served over loopback HTTP. Terminal integration exercises the installed command in a PTY, yt-dlp downloads, and FFmpeg/ffprobe without requiring YouTube access. The media tests require FFmpeg, ffprobe, Deno, and a POSIX PTY.

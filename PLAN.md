@@ -10,7 +10,17 @@ Build a Python command-line application named `ytdl` that downloads a YouTube vi
 ytdl <youtube-url>
 ```
 
-The command accepts one YouTube video URL. Validate the URL and retrieve video metadata and available media formats before presenting download choices. Playlist and batch downloading are outside the initial scope.
+The command accepts one YouTube video or playlist URL. Validate the URL and retrieve metadata before presenting download choices. A watch URL containing both a video ID and a playlist parameter still selects only that video; use a `/playlist?list=...` URL to download the whole playlist.
+
+## Playlist Downloads
+
+- Check that a playlist is publicly accessible before downloading any entries. Accessible unlisted playlists are supported without authentication.
+- For private or authentication-restricted playlists, show exactly: `Youtube playlist is private access, make sure playlist is public`.
+- Apply the requested audio/video format and quality to every entry. In interactive mode, prompt once using the first accessible video's formats.
+- Resolve each video's actual source formats independently. Explicit resolutions remain exact; the `--video` shortcut defaults to MP4 at 1080 pixels and falls back to the highest compatible lower resolution per item.
+- Process the playlist lazily with at most two active download workers, reduced to one on a single-CPU machine. Use one fragment download per worker and serialize single-threaded FFmpeg conversion to minimize CPU and memory usage.
+- Continue after individual inaccessible/deleted videos or download failures, report each failure, and show a final success/failure summary. Return a nonzero exit status if any item or playlist page fails.
+- On cancellation, stop pending work, clean up active temporary files, and preserve completed downloads.
 
 ## Interactive Workflow
 

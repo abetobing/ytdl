@@ -34,3 +34,20 @@ class Selection:
     height: int | None
     bitrate: int | None
     sources: tuple[dict[str, Any], ...]
+
+
+@dataclass(frozen=True)
+class DownloadRequest:
+    """Reusable output preferences, independent of any video's source streams."""
+
+    kind: MediaKind
+    extension: str
+    quality: int | None
+    allow_lower: bool = False
+
+
+@dataclass(frozen=True)
+class BulkResult:
+    total: int
+    succeeded: int
+    failed: int

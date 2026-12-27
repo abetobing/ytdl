@@ -5,12 +5,13 @@ from collections.abc import Sequence
 from pathlib import Path
 import re
 import sys
-from typing import cast
+from typing import Any, cast
 
-from .backend import download, fetch_metadata, inspect_tools, normalize_url
-from .formats import AUDIO_SPECS, VIDEO_MUXERS, available_options, select_download
-from .models import AppError, MediaKind
+from .backend import download, fetch_metadata, inspect_tools, is_playlist_url, normalize_url
+from .formats import AUDIO_SPECS, VIDEO_MUXERS, available_options, select_request
+from .models import AppError, Capabilities, DownloadRequest, MediaKind
 from .naming import build_filename
+from .playlists import download_playlist, open_playlist
 
 
 def prompt_choice(label: str, choices: Sequence[str]) -> str:
@@ -31,13 +32,53 @@ def _resolution(value: str) -> int:
     return int(value)
 
 
+def _audio_notice(has_bitrate: bool) -> None:
+    if has_bitrate:
+        print("Bitrate is an encoding target. A higher bitrate cannot restore quality absent from the source.")
+    else:
+        print("Bitrate selection does not apply to this format; preserve source quality as far as the output permits.")
+        print("Lossless encoding cannot restore information missing from the source.")
+
+
+def _choose_request(info: dict[str, Any], capabilities: Capabilities) -> DownloadRequest:
+    """Prompt once; these preferences may then be applied to every playlist item."""
+    while True:
+        kind = cast(MediaKind, prompt_choice("Media type", ("video", "audio")))
+        try:
+            options = available_options(info, capabilities, kind)
+            break
+        except AppError as exc:
+            other: MediaKind = "audio" if kind == "video" else "video"
+            try:
+                available_options(info, capabilities, other)
+            except AppError:
+                raise exc
+            print(str(exc))
+            print(f"Choose {other} instead.")
+    extension = prompt_choice("Output format", tuple(option.extension for option in options))
+    option = next(option for option in options if option.extension == extension)
+    quality = None
+    if option.quality_kind == "resolution":
+        labels = tuple(f"{height}p" for height in option.qualities)
+        chosen = prompt_choice("Video resolution", labels)
+        quality = option.qualities[labels.index(chosen)]
+    elif option.quality_kind == "bitrate":
+        _audio_notice(True)
+        labels = tuple(f"{rate} kbps" for rate in option.qualities)
+        chosen = prompt_choice("Audio bitrate", labels)
+        quality = option.qualities[labels.index(chosen)]
+    else:
+        _audio_notice(False)
+    return DownloadRequest(kind, extension, quality)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ytdl",
         description="Download a YouTube video as video or audio. Omit --format, --audio, and --video for interactive choices.",
         epilog="Files are saved to ~/Downloads. Download only material you are authorized to save. Requires FFmpeg, ffprobe, and Deno.",
     )
-    parser.add_argument("youtube_url", metavar="youtube-url", help="URL of one YouTube video (not a playlist)")
+    parser.add_argument("youtube_url", metavar="youtube-url", help="URL of a YouTube video or accessible playlist")
     parser.add_argument(
         "--format", "-f", choices=(*AUDIO_SPECS, *VIDEO_MUXERS), type=str.lower,
         help="output format; disables all prompts and infers audio or video",
@@ -84,65 +125,46 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         url = normalize_url(args.youtube_url)
         capabilities = inspect_tools()
+        request = None
+        if args.format is not None:
+            kind: MediaKind = "audio" if args.format in AUDIO_SPECS else "video"
+            request = DownloadRequest(
+                kind, args.format, args.bitrate if kind == "audio" else args.resolution,
+                allow_lower=default_resolution,
+            )
+        destination = Path.home() / "Downloads"
+        if is_playlist_url(url):
+            print("Checking playlist access...", flush=True)
+            with open_playlist(url, capabilities) as playlist:
+                print(f"Playlist: {playlist.get('title') or playlist.get('id', 'YouTube playlist')}")
+                print("Choices apply to every item. Using at most two download workers and one single-threaded FFmpeg conversion.")
+                if request is not None and request.kind == "audio":
+                    _audio_notice(request.quality is not None)
+                result = download_playlist(
+                    playlist, capabilities, destination, request,
+                    lambda info: _choose_request(info, capabilities), print,
+                )
+            print(f"Playlist complete: {result.succeeded} downloaded, {result.failed} failed ({result.total} total).")
+            return 1 if result.failed else 0
+
         print("Retrieving video information...", flush=True)
         info = fetch_metadata(url, capabilities)
         print(f"Video: {info.get('title') or info['id']}")
-        if args.format is None:
-            while True:
-                kind = cast(MediaKind, prompt_choice("Media type", ("video", "audio")))
-                try:
-                    options = available_options(info, capabilities, kind)
-                    break
-                except AppError as exc:
-                    other: MediaKind = "audio" if kind == "video" else "video"
-                    try:
-                        available_options(info, capabilities, other)
-                    except AppError:
-                        raise exc
-                    print(str(exc))
-                    print(f"Choose {other} instead.")
-            extension = prompt_choice("Output format", tuple(option.extension for option in options))
-        else:
-            kind = "audio" if args.format in AUDIO_SPECS else "video"
-            extension = args.format
-            options = available_options(info, capabilities, kind)
-        option = next((option for option in options if option.extension == extension), None)
-        if option is None:
-            raise AppError(f"The {extension} format is not available for {kind}.")
-        quality = None
-        if option.quality_kind == "resolution":
-            if args.format is None:
-                labels = tuple(f"{height}p" for height in option.qualities)
-                chosen = prompt_choice("Video resolution", labels)
-                quality = option.qualities[labels.index(chosen)]
-            elif default_resolution:
-                quality = next((height for height in option.qualities if height <= args.resolution), None)
-                if quality is None:
-                    raise AppError(f"No {extension} video resolution at or below {args.resolution} is available.")
-                if quality < args.resolution:
-                    print(f"{args.resolution}p unavailable; using {quality}p.")
-            else:
-                quality = args.resolution
-            quality_label = f"{quality}p"
-        elif option.quality_kind == "bitrate":
-            print("Bitrate is an encoding target. A higher bitrate cannot restore quality absent from the source.")
-            if args.format is None:
-                labels = tuple(f"{rate} kbps" for rate in option.qualities)
-                chosen = prompt_choice("Audio bitrate", labels)
-                quality = option.qualities[labels.index(chosen)]
-            else:
-                quality = args.bitrate
-            quality_label = f"{quality} kbps"
-        else:
-            print("Bitrate selection does not apply to this format; preserve source quality as far as the output permits.")
-            print("Lossless encoding cannot restore information missing from the source.")
-            quality_label = "source quality"
-        selection = select_download(info, capabilities, kind, extension, quality)
-        destination = Path.home() / "Downloads"
-        print(f"\nDownloading {kind}: {extension}, {quality_label}")
-        print(f"Destination: {destination / build_filename(info, kind, extension)} (numeric suffix if needed)")
-        print("Processing: stream-copy/remux; no video re-encoding." if kind == "video" else
-              f"Processing: extract/convert audio to {extension}; no video track.")
+        if request is None:
+            request = _choose_request(info, capabilities)
+        elif request.kind == "audio":
+            _audio_notice(request.quality is not None)
+        selection = select_request(info, capabilities, request)
+        if request.allow_lower and selection.height < request.quality:
+            print(f"{request.quality}p unavailable; using {selection.height}p.")
+        quality_label = (
+            f"{selection.height}p" if selection.kind == "video" else
+            f"{selection.bitrate} kbps" if selection.bitrate is not None else "source quality"
+        )
+        print(f"\nDownloading {selection.kind}: {selection.extension}, {quality_label}")
+        print(f"Destination: {destination / build_filename(info, selection.kind, selection.extension)} (numeric suffix if needed)")
+        print("Processing: stream-copy/remux; no video re-encoding." if selection.kind == "video" else
+              f"Processing: extract/convert audio to {selection.extension}; no video track.")
         path = download(info, selection, destination, capabilities, print)
         print(f"Saved: {path}")
         return 0

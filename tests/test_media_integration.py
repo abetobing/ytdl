@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shutil
 import subprocess
@@ -18,6 +19,8 @@ from time import monotonic
 import pytest
 
 ID = "testclip001"
+SECOND_ID = "testclip002"
+PLAYLIST_URL = "https://www.youtube.com/playlist?list=PL_silent_fixture"
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
@@ -75,10 +78,10 @@ def terminal(command, environment):
         os.close(master)
 
 
-def drive_cli(environment, answers, arguments=()):
+def drive_cli(environment, answers, arguments=(), *, url=None, expected_status=0):
     executable = Path(sys.executable).parent / "ytdl"
     assert executable.is_file(), "Install the package into the test environment first"
-    with terminal([str(executable), f"https://www.youtube.com/watch?v={ID}", *arguments], environment) as (master, process):
+    with terminal([str(executable), url or f"https://www.youtube.com/watch?v={ID}", *arguments], environment) as (master, process):
         transcript = bytearray()
         deadline = monotonic() + 20
         cursor = 0
@@ -107,8 +110,9 @@ def drive_cli(environment, answers, arguments=()):
                 assert b"Choose: " not in transcript, "Noninteractive invocation requested input"
         process.wait(timeout=3)
         output = transcript.decode(errors="replace")
-        assert process.returncode == 0, output
-        assert "Saved:" in output, output
+        assert process.returncode == expected_status, output
+        if expected_status == 0:
+            assert "Saved:" in output, output
         return output
 
 
@@ -121,11 +125,34 @@ def isolated_cli(tmp_path, media_server):
     metadata = tmp_path / "metadata.json"
     metadata.write_text(json.dumps(media_server), encoding="utf-8")
     (hooks / "sitecustomize.py").write_text(
-        "import json, os\nfrom ytdl import backend\n"
-        "def fixture_metadata(url, capabilities):\n"
+        "import json, os\n"
+        "from contextlib import contextmanager\n"
+        "from urllib.parse import parse_qs, urlsplit\n"
+        "from ytdl import backend, playlists\n"
+        "from ytdl.models import AppError\n"
+        "def payload():\n"
         "    with open(os.environ['YTDL_TEST_METADATA'], encoding='utf-8') as f:\n"
         "        return json.load(f)\n"
-        "backend.fetch_metadata = fixture_metadata\n", encoding="utf-8",
+        "def fixture_metadata(url, capabilities):\n"
+        "    data = payload()\n"
+        "    if 'playlist' not in data:\n"
+        "        return data\n"
+        "    if data['playlist'].get('_test_error'):\n"
+        "        raise AssertionError('Private playlist fetched video metadata')\n"
+        "    video_id = parse_qs(urlsplit(url).query)['v'][0]\n"
+        "    info = data['videos'][video_id]\n"
+        "    if info.get('_test_error'):\n"
+        "        raise AppError(info['_test_error'])\n"
+        "    return info\n"
+        "@contextmanager\n"
+        "def fixture_playlist(url, capabilities):\n"
+        "    info = payload()['playlist']\n"
+        "    if info.get('_test_error'):\n"
+        "        raise AppError(info['_test_error'])\n"
+        "    info['entries'] = iter(info['entries'])\n"
+        "    yield info\n"
+        "backend.fetch_metadata = fixture_metadata\n"
+        "playlists.open_playlist = fixture_playlist\n", encoding="utf-8",
     )
     environment = dict(os.environ, HOME=str(home), PYTHONPATH=str(hooks), YTDL_TEST_METADATA=str(metadata), PYTHONUNBUFFERED="1")
     return environment, home / "Downloads"
@@ -222,3 +249,139 @@ def test_explicit_flags_download_real_media_without_prompts(isolated_cli, argume
         assert len(video) == 1 and video[0]["height"] == height
         assert "mp4" in info["format"]["format_name"]
     assert not list(destination.glob(".ytdl-*"))
+
+
+@pytest.fixture
+def playlist_cli(isolated_cli):
+    environment, destination = isolated_cli
+    metadata = Path(environment["YTDL_TEST_METADATA"])
+    original = json.loads(metadata.read_text(encoding="utf-8"))
+    videos = {}
+    for video_id, suffix in ((ID, "One"), (SECOND_ID, "Two")):
+        info = dict(original)
+        info.update(
+            id=video_id,
+            title=f"Silent Clip {suffix}",
+            artist="Fixture Artist",
+            track=f"Silent Track {suffix}",
+            webpage_url=f"https://www.youtube.com/watch?v={video_id}",
+        )
+        if video_id == SECOND_ID:
+            info["formats"] = [source for source in info["formats"] if source.get("height", 0) < 1080]
+        videos[video_id] = info
+    payload = {
+        "playlist": {
+            "_type": "playlist",
+            "id": "PL_silent_fixture",
+            "title": "Silent Local Playlist",
+            "availability": "public",
+            "entries": [{"_type": "url", "id": video_id, "ie_key": "Youtube"} for video_id in videos],
+        },
+        "videos": videos,
+    }
+    metadata.write_text(json.dumps(payload), encoding="utf-8")
+    return environment, destination, payload
+
+
+def write_playlist_payload(environment, payload):
+    Path(environment["YTDL_TEST_METADATA"]).write_text(json.dumps(payload), encoding="utf-8")
+
+
+def assert_playlist_files(destination, output, extension, *, heights=None, bitrate=None):
+    expected = []
+    for index, (video_id, suffix) in enumerate(((ID, "One"), (SECOND_ID, "Two"))):
+        stem = (
+            f"Fixture Artist - Silent Track {suffix}"
+            if extension == "mp3"
+            else f"Tést% Creator - Silent Clip {suffix}"
+        )
+        path = destination / f"{stem} - {video_id}.{extension}"
+        expected.append(path)
+        assert path.is_file(), output
+        assert output.count(f"Saved: {path}") == 1, output
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+            capture_output=True, text=True, check=True, timeout=5,
+        )
+        info = json.loads(result.stdout)
+        audio = [stream for stream in info["streams"] if stream["codec_type"] == "audio"]
+        video = [stream for stream in info["streams"] if stream["codec_type"] == "video"]
+        assert len(audio) == 1
+        if extension == "mp3":
+            assert not video
+            assert audio[0]["codec_name"] == "mp3"
+            assert abs(int(audio[0]["bit_rate"]) - bitrate * 1000) <= 1000
+            assert info["format"]["format_name"] == "mp3"
+        else:
+            assert len(video) == 1
+            assert video[0]["codec_name"] == "h264" and video[0]["height"] == heights[index]
+            assert audio[0]["codec_name"] == "aac"
+            assert "mp4" in info["format"]["format_name"]
+    assert set(destination.iterdir()) == set(expected), "Unexpected output or leftover staging files"
+
+
+def assert_playlist_summary(output, *, total, succeeded, failed):
+    for label, count in (("total", total), ("downloaded", succeeded), ("failed", failed)):
+        assert re.search(
+            rf"(?:\b{label}\s*[:=]?\s*{count}\b|\b{count}\s+{label}\b)",
+            output,
+            re.IGNORECASE,
+        ), output
+
+
+@pytest.mark.parametrize("arguments,extension,heights,bitrate", [
+    (["--audio"], "mp3", None, 192),
+    (["--video"], "mp4", (1080, 180), None),
+])
+def test_playlist_flags_download_each_real_item(playlist_cli, arguments, extension, heights, bitrate):
+    environment, destination, _ = playlist_cli
+    output = drive_cli(environment, [], arguments, url=PLAYLIST_URL)
+    assert "Choose: " not in output
+    assert "Media type" not in output and "Output format" not in output
+    assert_playlist_summary(output, total=2, succeeded=2, failed=0)
+    assert_playlist_files(destination, output, extension, heights=heights, bitrate=bitrate)
+
+
+@pytest.mark.parametrize("kind,extension,quality,heights,bitrate", [
+    ("audio", "mp3", "128 kbps", None, 128),
+    ("video", "mp4", "180p", (180, 180), None),
+])
+def test_interactive_playlist_prompts_once_and_applies_choice_to_all_items(
+    playlist_cli, kind, extension, quality, heights, bitrate,
+):
+    environment, destination, _ = playlist_cli
+    output = drive_cli(environment, [kind, extension, quality], url=PLAYLIST_URL)
+    assert output.count("Media type") == 1, output
+    assert output.count("Output format") == 1, output
+    assert output.count("Audio bitrate" if kind == "audio" else "Video resolution") == 1, output
+    assert output.count("Choose: ") == 3, output
+    assert output.index("Media type") < output.index("Output format") < output.index("Processing...")
+    assert_playlist_summary(output, total=2, succeeded=2, failed=0)
+    assert_playlist_files(destination, output, extension, heights=heights, bitrate=bitrate)
+
+
+def test_private_playlist_stops_before_prompts_or_downloads(playlist_cli):
+    environment, destination, payload = playlist_cli
+    error = "Youtube playlist is private access, make sure playlist is public"
+    payload["playlist"]["_test_error"] = error
+    payload["playlist"]["availability"] = "private"
+    write_playlist_payload(environment, payload)
+    output = drive_cli(environment, [], url=PLAYLIST_URL, expected_status=1)
+    assert f"Error: {error}" in output
+    assert "Saved:" not in output and "Processing..." not in output and "Choose: " not in output
+    assert not destination.exists() or not any(destination.iterdir())
+
+
+def test_playlist_partial_failure_keeps_successful_real_downloads(playlist_cli):
+    environment, destination, payload = playlist_cli
+    private_id = "testclip003"
+    payload["playlist"]["entries"].insert(1, {
+        "_type": "url", "id": private_id, "ie_key": "Youtube", "availability": "private",
+    })
+    payload["videos"][private_id] = {"_test_error": "Video is private"}
+    write_playlist_payload(environment, payload)
+    output = drive_cli(environment, [], ["--audio"], url=PLAYLIST_URL, expected_status=1)
+    assert "private" in output.casefold(), output
+    assert "Choose: " not in output
+    assert_playlist_summary(output, total=3, succeeded=2, failed=1)
+    assert_playlist_files(destination, output, "mp3", bitrate=192)

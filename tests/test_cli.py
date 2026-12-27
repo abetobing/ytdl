@@ -54,7 +54,7 @@ def test_argument_errors_and_help(capsys):
     assert "youtube-url" in capsys.readouterr().err
     assert cli.main(["--help"]) == 0
     assert "~/Downloads" in capsys.readouterr().out
-    assert cli.main(["https://youtube.com/playlist?list=test"]) == 1
+    assert cli.main(["https://youtube.com/@channel"]) == 1
     assert "Saved:" not in capsys.readouterr().out
 
 

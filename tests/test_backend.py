@@ -1,6 +1,8 @@
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 import json
 from pathlib import Path
-from subprocess import CalledProcessError
+from subprocess import CalledProcessError, TimeoutExpired
+from threading import Event, Lock
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -39,7 +41,7 @@ def test_normalizes_only_explicit_videos(value):
 
 
 @pytest.mark.parametrize("value", [
-    "invalid", "https://youtube.com/playlist?list=PL123", "https://youtube.com/@channel",
+    "invalid", "https://youtube.com/@channel",
     f"https://youtube.com.evil.test/watch?v={ID}", f"https://evil.test/youtube.com/watch?v={ID}",
     f"ftp://youtube.com/watch?v={ID}", f"https://user@youtube.com/watch?v={ID}",
     f"https://youtube.com:81/watch?v={ID}", f"https://youtube.com:bad/watch?v={ID}",
@@ -165,6 +167,8 @@ def test_exact_streams_and_safe_publication(caps, metadata, tmp_path):
     assert command.count("-i") == 2
     assert "0:v:0" in command and "1:a:0" in command
     assert command[command.index("-c") + 1] == "copy"
+    assert command.count("-threads") == 3
+    assert all(command[index + 1] == "1" for index, value in enumerate(command) if value in {"-threads", "-filter_threads"})
     assert "Processing..." in messages
     assert metadata["requested_formats"]  # processing did not mutate the caller's selection
 
@@ -231,3 +235,118 @@ def test_processor_failure_and_cancellation():
             backend._run_processor(["ffmpeg"], lambda _: None)
         process.terminate.assert_called_once()
         assert process.communicate.call_count == 2
+
+
+@pytest.mark.parametrize("url", [
+    "https://www.youtube.com/playlist?list=PL123",
+    "https://music.youtube.com/playlist?list=OLAK5uy_test&si=tracking",
+    "https://m.youtube.com/playlist/?list=WL",
+])
+def test_normalizes_playlist_urls(url):
+    normalized = backend.normalize_url(url)
+    assert normalized.startswith("https://www.youtube.com/playlist?list=")
+    assert "&" not in normalized
+    assert backend.is_playlist_url(normalized)
+
+
+@pytest.mark.parametrize("url", [
+    "https://youtube.com/playlist", "https://youtube.com/playlist?list=",
+    "https://youtube.com/playlist?list=PL1&list=PL2",
+    "https://youtube.com/playlist?list=../unsafe",
+    "https://youtube.com/playlist?list=" + "x" * 129,
+    "https://youtu.be/playlist?list=PL123",
+])
+def test_invalid_playlist_urls_are_rejected(url):
+    with pytest.raises(AppError, match="playlist URL"):
+        backend.normalize_url(url)
+
+
+def test_cancellation_during_processing_terminates_child():
+    cancel = Event()
+    with patch.object(backend.subprocess, "Popen") as popen:
+        process = popen.return_value
+
+        def communicate(timeout=None):
+            if not cancel.is_set():
+                cancel.set()
+                raise TimeoutExpired("ffmpeg", timeout)
+            return None, ""
+
+        process.communicate.side_effect = communicate
+        with pytest.raises(CancelledError):
+            backend._run_processor(["ffmpeg"], lambda _: None, cancel=cancel)
+        process.terminate.assert_called_once()
+        assert process.communicate.call_count == 2
+
+
+def test_pre_cancelled_download_creates_no_files(caps, metadata, tmp_path):
+    cancel = Event()
+    cancel.set()
+    selection = Selection("video", "mp4", 360, None, tuple(metadata["formats"]))
+    with patch.object(backend, "YoutubeDL") as factory:
+        with pytest.raises(CancelledError):
+            backend.download(metadata, selection, tmp_path / "Downloads", caps, lambda _: None, cancel=cancel)
+    factory.assert_not_called()
+    assert not (tmp_path / "Downloads").exists()
+
+
+def test_parallel_downloads_serialize_cpu_processing(caps, metadata, tmp_path):
+    state = {"active": 0, "peak": 0, "ready": 0}
+    lock = Lock()
+    both_ready = Event()
+    release = Event()
+    selection = Selection("video", "mp4", 360, None, tuple(metadata["formats"]))
+
+    def report(message):
+        if message == "Processing...":
+            with lock:
+                state["ready"] += 1
+                if state["ready"] == 2:
+                    both_ready.set()
+
+    def process(command, report):
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        try:
+            assert release.wait(2), "processing was never released"
+            Path(command[-1]).write_bytes(b"processed")
+        finally:
+            with lock:
+                state["active"] -= 1
+
+    with patch.object(backend, "YoutubeDL") as factory, patch.object(backend, "_run_processor", side_effect=process):
+        fake_download(factory)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(backend.download, metadata, selection, tmp_path / str(index), caps, report) for index in range(2)]
+            try:
+                assert both_ready.wait(2), "both downloads should finish before processing is released"
+            finally:
+                release.set()
+            outputs = [future.result(timeout=2) for future in futures]
+    assert state["peak"] == 1
+    assert all(path.read_bytes() == b"processed" for path in outputs)
+    assert not list(tmp_path.glob("**/.ytdl-*"))
+
+
+def test_cancellation_while_waiting_for_processing_slot(caps, metadata, tmp_path):
+    cancel = Event()
+    ready = Event()
+    selection = Selection("video", "mp4", 360, None, tuple(metadata["formats"]))
+    with patch.object(backend, "YoutubeDL") as factory, patch.object(backend, "_run_processor") as processor:
+        fake_download(factory)
+        with backend._PROCESSING:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(
+                    backend.download, metadata, selection, tmp_path, caps,
+                    lambda message: ready.set() if message == "Processing..." else None,
+                    cancel=cancel,
+                )
+                try:
+                    assert ready.wait(2)
+                finally:
+                    cancel.set()
+                with pytest.raises(CancelledError):
+                    future.result(timeout=2)
+        processor.assert_not_called()
+    assert list(tmp_path.iterdir()) == []
