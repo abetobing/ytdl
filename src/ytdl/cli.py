@@ -34,22 +34,38 @@ def _resolution(value: str) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="ytdl",
-        description="Download a YouTube video as video or audio. Omit --format for interactive choices.",
+        description="Download a YouTube video as video or audio. Omit --format, --audio, and --video for interactive choices.",
         epilog="Files are saved to ~/Downloads. Download only material you are authorized to save. Requires FFmpeg, ffprobe, and Deno.",
     )
     parser.add_argument("youtube_url", metavar="youtube-url", help="URL of one YouTube video (not a playlist)")
     parser.add_argument(
-        "--format", choices=(*AUDIO_SPECS, *VIDEO_MUXERS), type=str.lower,
+        "--format", "-f", choices=(*AUDIO_SPECS, *VIDEO_MUXERS), type=str.lower,
         help="output format; disables all prompts and infers audio or video",
     )
+    media_args = parser.add_mutually_exclusive_group()
+    media_args.add_argument("--audio", action="store_true", help="audio only, without prompts; defaults to MP3 at 192 kbps")
+    media_args.add_argument("--video", action="store_true", help="video without prompts; defaults to MP4 at 1080 pixels or the highest available lower resolution")
     quality_args = parser.add_mutually_exclusive_group()
-    quality_args.add_argument("--bitrate", type=int, metavar="KBPS", help="audio encoding bitrate, e.g. 192")
-    quality_args.add_argument("--resolution", type=_resolution, metavar="HEIGHT", help="exact video height in pixels, e.g. 1080 (no p suffix)")
+    quality_args.add_argument("--bitrate", "-b", type=int, metavar="KBPS", help="audio encoding bitrate, e.g. 192")
+    quality_args.add_argument("--resolution", "-r", type=_resolution, metavar="HEIGHT", help="exact video height in pixels, e.g. 1080 (no p suffix)")
     try:
         args = parser.parse_args(argv)
+        default_resolution = args.video and args.resolution is None
+        if args.audio:
+            if args.format is not None and args.format not in AUDIO_SPECS:
+                parser.error("--audio requires an audio output format")
+            args.format = args.format or "mp3"
+            if args.bitrate is None and AUDIO_SPECS[args.format][2]:
+                args.bitrate = 192
+        elif args.video:
+            if args.format is not None and args.format not in VIDEO_MUXERS:
+                parser.error("--video requires a video output format")
+            args.format = args.format or "mp4"
+            if default_resolution:
+                args.resolution = 1080
         if args.format is None:
             if args.bitrate is not None or args.resolution is not None:
-                parser.error("--bitrate and --resolution require --format")
+                parser.error("--bitrate and --resolution require --format, --audio, or --video")
         elif args.format in AUDIO_SPECS:
             if args.resolution is not None:
                 parser.error("--resolution is only valid for video formats")
@@ -99,6 +115,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 labels = tuple(f"{height}p" for height in option.qualities)
                 chosen = prompt_choice("Video resolution", labels)
                 quality = option.qualities[labels.index(chosen)]
+            elif default_resolution:
+                quality = next((height for height in option.qualities if height <= args.resolution), None)
+                if quality is None:
+                    raise AppError(f"No {extension} video resolution at or below {args.resolution} is available.")
+                if quality < args.resolution:
+                    print(f"{args.resolution}p unavailable; using {quality}p.")
             else:
                 quality = args.resolution
             quality_label = f"{quality}p"

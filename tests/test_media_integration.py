@@ -185,12 +185,24 @@ def test_installed_cli_downloads_and_processes_real_media(isolated_cli, kind, ex
     assert not list(destination.glob(".ytdl-*"))
 
 
-@pytest.mark.parametrize("arguments,extension", [
-    (["--format=mp3", "--bitrate=192"], "mp3"),
-    (["--format=mp4", "--resolution=1080"], "mp4"),
+@pytest.mark.parametrize("arguments,extension,height,bitrate,lower_only", [
+    (["--format=mp3", "--bitrate=192"], "mp3", None, 192, False),
+    (["--format=mp4", "--resolution=1080"], "mp4", 1080, None, False),
+    (["-f", "mp3", "-b", "192"], "mp3", None, 192, False),
+    (["-f", "mp4", "-r", "1080"], "mp4", 1080, None, False),
+    (["--audio"], "mp3", None, 192, False),
+    (["--audio", "-b", "256"], "mp3", None, 256, False),
+    (["--video"], "mp4", 1080, None, False),
+    (["--video"], "mp4", 180, None, True),
+    (["--video", "-r", "180"], "mp4", 180, None, False),
 ])
-def test_explicit_flags_download_real_media_without_prompts(isolated_cli, arguments, extension):
+def test_explicit_flags_download_real_media_without_prompts(isolated_cli, arguments, extension, height, bitrate, lower_only):
     environment, destination = isolated_cli
+    if lower_only:
+        metadata = Path(environment["YTDL_TEST_METADATA"])
+        info = json.loads(metadata.read_text(encoding="utf-8"))
+        info["formats"] = [source for source in info["formats"] if source.get("height", 0) < 1080]
+        metadata.write_text(json.dumps(info), encoding="utf-8")
     output = drive_cli(environment, [], arguments)
     expected = destination / f"Tést% Creator - Silent Clip - {ID}.{extension}"
     assert f"Saved: {expected}" in output
@@ -205,8 +217,8 @@ def test_explicit_flags_download_real_media_without_prompts(isolated_cli, argume
     assert len(audio) == 1
     if extension == "mp3":
         assert not video and audio[0]["codec_name"] == "mp3"
-        assert abs(int(audio[0]["bit_rate"]) - 192000) <= 1000
+        assert abs(int(audio[0]["bit_rate"]) - bitrate * 1000) <= 1000
     else:
-        assert len(video) == 1 and video[0]["height"] == 1080 and video[0]["width"] == 1920
+        assert len(video) == 1 and video[0]["height"] == height
         assert "mp4" in info["format"]["format_name"]
     assert not list(destination.glob(".ytdl-*"))

@@ -46,7 +46,20 @@ ytdl 'https://www.youtube.com/watch?v=<video-id>' --format=mp3 --bitrate=192
 ytdl 'https://www.youtube.com/watch?v=<video-id>' --format=mp4 --resolution=1080
 ```
 
-`--format` infers audio or video and disables all prompts. Lossy audio formats require `--bitrate` in kbps; video formats require `--resolution` as a positive numeric height in pixels, such as `1080`, without a `p` suffix. WAV and FLAC need only `--format=wav` or `--format=flac`, with no bitrate. Invalid combinations, unsupported bitrates, and unavailable formats or resolutions fail with a nonzero exit status—there is no silent fallback. Omit all these options to keep the interactive workflow.
+`--format` has the alias `-f`; `--bitrate` has the alias `-b`; `--resolution` has the alias `-r`. For example, use `-f mp3 -b 192` or `-f mp4 -r 1080`. Resolution values are positive numeric heights in pixels, such as `1080`, without a `p` suffix.
+
+For no-prompt downloads with defaults:
+
+```sh
+ytdl 'https://www.youtube.com/watch?v=<video-id>' --audio
+ytdl 'https://www.youtube.com/watch?v=<video-id>' --video
+```
+
+- `--audio`: MP3 audio only at 192 kbps. Override the bitrate with, for example, `--audio -b 256`.
+- `--video`: MP4 at 1080 pixels, falling back to the highest available compatible resolution below 1080. If only higher resolutions exist, fail rather than upscale or select a higher resolution. Override with, for example, `--video -r 720`; an explicit resolution must be available exactly and never falls back.
+- `--audio` and `--video` are mutually exclusive. A compatible `--format` may override the default container; incompatible media types are rejected. WAV and FLAC do not accept a bitrate.
+
+Without a shortcut, `--format` still infers audio or video and disables all prompts. Lossy audio formats require a bitrate, and video formats require an exact resolution. WAV and FLAC need only `--format=wav` or `--format=flac`. Invalid combinations, unsupported bitrates, and unavailable formats or explicit resolutions fail with a nonzero exit status. Omit all these options to keep the interactive workflow.
 
 - Video: MP4, WebM, or MKV when source codecs and installed tools are compatible. Only actual source resolutions are offered; video is not re-encoded or upscaled. Available source audio is retained.
 - Audio: MP3, WAV, M4A, FLAC, or Opus when installed encoders support them. Lossy formats prompt for an encoding bitrate target; WAV and FLAC do not. Higher bitrates and lossless conversion cannot recover quality missing from the source.

@@ -104,6 +104,21 @@ def test_no_compatible_formats_fails(capsys):
     (["--format=opus", "--bitrate=128"], "audio", "opus", 128),
     (["--format=wav"], "audio", "wav", None),
     (["--format=flac"], "audio", "flac", None),
+    (["-f", "mp3", "-b", "192"], "audio", "mp3", 192),
+    (["-f", "mp4", "-r", "1080"], "video", "mp4", 1080),
+    (["--format=mp3", "-b", "192"], "audio", "mp3", 192),
+    (["--format=mp3", "-b192"], "audio", "mp3", 192),
+    (["--format=mp4", "-r", "1080"], "video", "mp4", 1080),
+    (["--format=mp4", "-r1080"], "video", "mp4", 1080),
+    (["--audio"], "audio", "mp3", 192),
+    (["--audio", "-b", "256"], "audio", "mp3", 256),
+    (["--audio", "--bitrate=128"], "audio", "mp3", 128),
+    (["--audio", "--format=m4a"], "audio", "m4a", 192),
+    (["--audio", "--format=wav"], "audio", "wav", None),
+    (["--audio", "--format=flac"], "audio", "flac", None),
+    (["--video"], "video", "mp4", 1080),
+    (["--video", "-r", "1080"], "video", "mp4", 1080),
+    (["--video", "--format=mkv"], "video", "mkv", 1080),
 ])
 def test_explicit_arguments_download_exact_quality_without_input(arguments, kind, extension, quality, tmp_path, capsys):
     info = dict(INFO, formats=[*INFO["formats"], dict(INFO["formats"][0], format_id="hd", height=1080)])
@@ -142,6 +157,16 @@ def test_explicit_arguments_download_exact_quality_without_input(arguments, kind
     (["--format=mp4", "--resolution=1080.5"], "positive height"),
     (["--format=mp4", "--resolution=1080i"], "positive height"),
     (["--format=mp3", "--bitrate=192", "--resolution=1080"], "not allowed with argument"),
+    (["--audio", "--video"], "not allowed with argument"),
+    (["--audio", "--format=mp4"], "requires an audio output format"),
+    (["--video", "--format=mp3"], "requires a video output format"),
+    (["--audio", "-r", "1080"], "only valid for video"),
+    (["--video", "-b", "192"], "only valid for audio"),
+    (["--audio", "--format=wav", "-b", "192"], "does not accept --bitrate"),
+    (["--audio", "-b", "0"], "requires --bitrate"),
+    (["--video", "-r", "1080p"], "positive height"),
+    (["-b", "192"], "require --format"),
+    (["-r", "1080"], "require --format"),
 ])
 def test_invalid_flags_fail_before_network_or_prompts(arguments, message, capsys):
     with patch.object(cli, "inspect_tools") as inspect, patch("builtins.input", side_effect=AssertionError("Unexpected prompt")) as input_mock, patch.object(cli, "download") as download:
@@ -160,6 +185,13 @@ def test_invalid_flags_fail_before_network_or_prompts(arguments, message, capsys
      Capabilities("ffmpeg", "ffprobe", "deno", CAPS.encoders - {"libmp3lame"}, CAPS.decoders, CAPS.muxers),
      "mp3 format is not available"),
     (["--format=webm", "--resolution=360"], CAPS, "webm format is not available"),
+    (["--video", "-r", "1080"], CAPS, "selected quality is not available"),
+    (["--audio"],
+     Capabilities("ffmpeg", "ffprobe", "deno", CAPS.encoders - {"libmp3lame"}, CAPS.decoders, CAPS.muxers),
+     "mp3 format is not available"),
+    (["--video"],
+     Capabilities("ffmpeg", "ffprobe", "deno", CAPS.encoders, CAPS.decoders, CAPS.muxers - {"mp4"}),
+     "mp4 format is not available"),
 ])
 def test_unavailable_explicit_requests_never_fallback_or_prompt(arguments, caps, message, capsys):
     with patch.object(cli, "inspect_tools", return_value=caps), patch.object(cli, "fetch_metadata", return_value=INFO), patch.object(cli, "download") as download, patch("builtins.input", side_effect=AssertionError("Unexpected prompt")) as input_mock:
@@ -169,3 +201,40 @@ def test_unavailable_explicit_requests_never_fallback_or_prompt(arguments, caps,
     assert "Saved:" not in output.out
     input_mock.assert_not_called()
     download.assert_not_called()
+
+
+@pytest.mark.parametrize("heights,arguments,expected", [
+    ([360, 1080, 720, 2160], ["--video"], 1080),
+    ([2160, 360, 720], ["--video"], 720),
+    ([360], ["--video"], 360),
+    ([1080], ["--video"], 1080),
+    ([720, 2160], ["--video", "-r", "720"], 720),
+    ([720, 2160], ["--video", "--format=mkv"], 720),
+])
+def test_video_shortcut_selects_highest_compatible_height_under_default(heights, arguments, expected, capsys):
+    video = INFO["formats"][0]
+    info = dict(INFO, formats=[
+        *(dict(video, height=height, format_id=f"v{height}") for height in heights),
+        INFO["formats"][1],
+    ])
+    with patch.object(cli, "inspect_tools", return_value=CAPS), patch.object(cli, "fetch_metadata", return_value=info), patch.object(cli, "download", return_value=Path("/saved.mp4")) as download, patch("builtins.input", side_effect=AssertionError("Unexpected prompt")) as input_mock:
+        assert cli.main([URL, *arguments]) == 0
+    selection = download.call_args.args[1]
+    assert selection.height == expected
+    assert selection.sources[0]["height"] == expected
+    assert selection.kind == "video"
+    input_mock.assert_not_called()
+    assert "Choose:" not in capsys.readouterr().out
+
+
+def test_video_shortcut_rejects_sources_only_above_default(capsys):
+    info = dict(INFO, formats=[
+        dict(INFO["formats"][0], height=1440), INFO["formats"][1],
+    ])
+    with patch.object(cli, "inspect_tools", return_value=CAPS), patch.object(cli, "fetch_metadata", return_value=info), patch.object(cli, "download") as download, patch("builtins.input", side_effect=AssertionError("Unexpected prompt")) as input_mock:
+        assert cli.main([URL, "--video"]) == 1
+    output = capsys.readouterr()
+    assert "at or below 1080" in output.err
+    assert "Saved:" not in output.out
+    download.assert_not_called()
+    input_mock.assert_not_called()
