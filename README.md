@@ -39,6 +39,15 @@ ytdl 'https://www.youtube.com/watch?v=<video-id>'
 
 Select a numbered option or type its label. Downloading starts after the last selection; Ctrl-C cancels. Playlist-only URLs and ongoing/upcoming live streams are unsupported. Watch URLs with a playlist parameter download only the specified video.
 
+To download without any prompts, specify the format and its quality:
+
+```sh
+ytdl 'https://www.youtube.com/watch?v=<video-id>' --format=mp3 --bitrate=192
+ytdl 'https://www.youtube.com/watch?v=<video-id>' --format=mp4 --resolution=1080p
+```
+
+`--format` infers audio or video and disables all prompts. Lossy audio formats require `--bitrate` in kbps; video formats require `--resolution` as a height followed by `p`. WAV and FLAC need only `--format=wav` or `--format=flac`, with no bitrate. Invalid combinations, unsupported bitrates, and unavailable formats or resolutions fail with a nonzero exit status—there is no silent fallback. Omit all these options to keep the interactive workflow.
+
 - Video: MP4, WebM, or MKV when source codecs and installed tools are compatible. Only actual source resolutions are offered; video is not re-encoded or upscaled. Available source audio is retained.
 - Audio: MP3, WAV, M4A, FLAC, or Opus when installed encoders support them. Lossy formats prompt for an encoding bitrate target; WAV and FLAC do not. Higher bitrates and lossless conversion cannot recover quality missing from the source.
 

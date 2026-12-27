@@ -36,6 +36,11 @@ def media_server(tmp_path_factory):
     ], check=True, timeout=10)
     subprocess.run([
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+        "color=c=blue:s=1920x1080:r=2:d=1", "-c:v", "libx264", "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p", "-an", str(root / "video1080.mp4"),
+    ], check=True, timeout=10)
+    subprocess.run([
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
         "anullsrc=r=44100:cl=stereo", "-t", "1", "-c:a", "aac", str(root / "audio.m4a"),
     ], check=True, timeout=10)
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=str(root)))
@@ -47,6 +52,7 @@ def media_server(tmp_path_factory):
                "extractor": "youtube", "extractor_key": "Youtube", "webpage_url": f"https://www.youtube.com/watch?v={ID}",
                "formats": [
                    {"format_id": "v", "url": f"{base}/video.mp4", "ext": "mp4", "protocol": "http", "vcodec": "avc1.64000c", "acodec": "none", "height": 180, "width": 320, "fps": 10},
+                   {"format_id": "hd", "url": f"{base}/video1080.mp4", "ext": "mp4", "protocol": "http", "vcodec": "avc1", "acodec": "none", "height": 1080, "width": 1920, "fps": 2},
                    {"format_id": "a", "url": f"{base}/audio.m4a", "ext": "m4a", "protocol": "http", "vcodec": "none", "acodec": "mp4a.40.2", "asr": 44100, "audio_channels": 2},
                ]}
     finally:
@@ -69,10 +75,10 @@ def terminal(command, environment):
         os.close(master)
 
 
-def drive_cli(environment, answers):
+def drive_cli(environment, answers, arguments=()):
     executable = Path(sys.executable).parent / "ytdl"
     assert executable.is_file(), "Install the package into the test environment first"
-    with terminal([str(executable), f"https://www.youtube.com/watch?v={ID}"], environment) as (master, process):
+    with terminal([str(executable), f"https://www.youtube.com/watch?v={ID}", *arguments], environment) as (master, process):
         transcript = bytearray()
         deadline = monotonic() + 20
         cursor = 0
@@ -97,7 +103,8 @@ def drive_cli(environment, answers):
             cursor = transcript.index(b"Choose: ", cursor) + len(b"Choose: ")
             os.write(master, answer.encode() + b"\n")
         while receive():
-            pass
+            if arguments:
+                assert b"Choose: " not in transcript, "Noninteractive invocation requested input"
         process.wait(timeout=3)
         output = transcript.decode(errors="replace")
         assert process.returncode == 0, output
@@ -175,4 +182,31 @@ def test_installed_cli_downloads_and_processes_real_media(isolated_cli, kind, ex
             assert audio[0]["codec_name"] == "aac" and "mp4" in info["format"]["format_name"]
         else:
             assert audio[0]["codec_name"] == "flac"
+    assert not list(destination.glob(".ytdl-*"))
+
+
+@pytest.mark.parametrize("arguments,extension", [
+    (["--format=mp3", "--bitrate=192"], "mp3"),
+    (["--format=mp4", "--resolution=1080p"], "mp4"),
+])
+def test_explicit_flags_download_real_media_without_prompts(isolated_cli, arguments, extension):
+    environment, destination = isolated_cli
+    output = drive_cli(environment, [], arguments)
+    expected = destination / f"Tést% Creator - Silent Clip - {ID}.{extension}"
+    assert f"Saved: {expected}" in output
+    assert "Choose: " not in output and "Media type" not in output and "Output format" not in output
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(expected)],
+        capture_output=True, text=True, check=True, timeout=5,
+    )
+    info = json.loads(result.stdout)
+    audio = [s for s in info["streams"] if s["codec_type"] == "audio"]
+    video = [s for s in info["streams"] if s["codec_type"] == "video"]
+    assert len(audio) == 1
+    if extension == "mp3":
+        assert not video and audio[0]["codec_name"] == "mp3"
+        assert abs(int(audio[0]["bit_rate"]) - 192000) <= 1000
+    else:
+        assert len(video) == 1 and video[0]["height"] == 1080 and video[0]["width"] == 1920
+        assert "mp4" in info["format"]["format_name"]
     assert not list(destination.glob(".ytdl-*"))
